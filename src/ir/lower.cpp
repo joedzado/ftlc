@@ -2160,6 +2160,122 @@ class Lowerer {
             Inst* st = emit(Op::Store, Ty::None, {p, v});
             st->mem = v->ty;
         };
+        if constexpr (arch_info.arch == Arch::A64) {
+            if (n == "__builtin_ftl_vnop1" && e->cargs().size() == 3) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128, {vload(value(e->cargs()[2]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | (1LL << 32);
+                vstore(d, r);
+                return d;
+            }
+            if (n == "__builtin_ftl_vnop2" && e->cargs().size() == 4) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128, {vload(value(e->cargs()[2])), vload(value(e->cargs()[3]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | (2LL << 32);
+                vstore(d, r);
+                return d;
+            }
+            if ((n == "__builtin_ftl_vnop3" || n == "__builtin_ftl_vntbl2") && e->cargs().size() == 5) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128,
+                               {vload(value(e->cargs()[2])), vload(value(e->cargs()[3])), vload(value(e->cargs()[4]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | ((n == "__builtin_ftl_vntbl2" ? 4LL : 3LL) << 32);
+                vstore(d, r);
+                return d;
+            }
+            if (n == "__builtin_ftl_vld64" && e->cargs().size() == 2) {
+                Inst* d = value(e->cargs()[0]);
+                Inst* p = value(e->cargs()[1]);
+                Inst* l = emit(Op::Load, Ty::F64, {p});
+                l->mem = Ty::F64;
+                Inst* r = emit(Op::Bitcast, Ty::V128, {l});
+                vstore(d, r);
+                return d;
+            }
+            if (n == "__builtin_ftl_vst64" && e->cargs().size() == 2) {
+                Inst* p = value(e->cargs()[0]);
+                Inst* v = vload(value(e->cargs()[1]));
+                Inst* f = emit(Op::Bitcast, Ty::F64, {v});
+                Inst* s = emit(Op::Store, Ty::None, {p, f});
+                s->mem = Ty::F64;
+                return s;
+            }
+            if (n == "__builtin_ftl_vngpr" && e->cargs().size() == 3) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128, {value(e->cargs()[2])});
+                r->imm = (insn & 0xFFFFFFFFLL) | (7LL << 32);
+                vstore(d, r);
+                return d;
+            }
+            if (n == "__builtin_ftl_vnins" && e->cargs().size() == 4) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128, {vload(value(e->cargs()[2])), value(e->cargs()[3])});
+                r->imm = (insn & 0xFFFFFFFFLL) | (8LL << 32);
+                vstore(d, r);
+                return d;
+            }
+            if (n == "__builtin_ftl_vnint" && e->cargs().size() == 2) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* r = emit(Op::VToInt, Ty::I64, {vload(value(e->cargs()[1]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | (5LL << 32);
+                return r;
+            }
+            if (n == "__builtin_ftl_vnred" && e->cargs().size() == 3) {
+                i64 insn = constant(e->cargs()[0]);
+                i64 sz = constant(e->cargs()[1]) & 3;
+                Inst* r = emit(Op::VToInt, Ty::I64, {vload(value(e->cargs()[2]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | (6LL << 32) | (sz << 35);
+                return r;
+            }
+            if (n == "__builtin_ftl_vnldn" && e->cargs().size() == 3) {
+                i64 cnt = constant(e->cargs()[0]) & 7;
+                Inst* a0 = value(e->cargs()[1]);
+                Inst* a1 = value(e->cargs()[2]);
+                Inst* r = emit(Op::VMem, Ty::None, {a0, a1});
+                r->imm = cnt | (1LL << 32);
+                return r;
+            }
+            if ((n == "__builtin_ftl_vnst2v" && e->cargs().size() == 3)
+                || (n == "__builtin_ftl_vnst3v" && e->cargs().size() == 4)
+                || (n == "__builtin_ftl_vnst4v" && e->cargs().size() == 5)) {
+                i64 cnt = n[18] - '0';
+                Inst* p = value(e->cargs()[0]);
+                Vec<Inst*> ops;
+                ops.push_back(p);
+                for (usize k = 1; k < e->cargs().size(); ++k) ops.push_back(vload(value(e->cargs()[k])));
+                Inst* r = emit(Op::VMem, Ty::None, {});
+                r->ops.assign(ops.begin(), ops.end());
+                r->imm = cnt | (3LL << 32);
+                return r;
+            }
+            if (n == "__builtin_ftl_vntbl4" && e->cargs().size() == 7) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128,
+                               {vload(value(e->cargs()[2])), vload(value(e->cargs()[3])),
+                                vload(value(e->cargs()[4])), vload(value(e->cargs()[5])),
+                                vload(value(e->cargs()[6]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | (10LL << 32);
+                vstore(d, r);
+                return d;
+            }
+            if (n == "__builtin_ftl_vntbx4" && e->cargs().size() == 8) {
+                i64 insn = constant(e->cargs()[0]);
+                Inst* d = value(e->cargs()[1]);
+                Inst* r = emit(Op::VOp, Ty::V128,
+                               {vload(value(e->cargs()[2])), vload(value(e->cargs()[3])),
+                                vload(value(e->cargs()[4])), vload(value(e->cargs()[5])),
+                                vload(value(e->cargs()[6])), vload(value(e->cargs()[7]))});
+                r->imm = (insn & 0xFFFFFFFFLL) | (11LL << 32);
+                vstore(d, r);
+                return d;
+            }
+        }
         if ((n == "__builtin_ftl_vop" && e->cargs().size() == 4)
             || (n == "__builtin_ftl_vop3" && e->cargs().size() == 5)) {
             i64 enc = constant(e->cargs()[0]);

@@ -1031,13 +1031,22 @@ class FuncAlloc {
             iv.save_cost = -1;
             if (!iv.allowed) continue;
             f32 cost = 0;
+            bool crosses = false;
             i32 last_block = -1;
             for (const LiveRange& r : iv.ranges)
                 for (usize k = calls_upto(r.from), e = calls_upto(r.to); k < e; ++k) {
+                    crosses = true;
                     cost += call_freq_[k];
                     if (call_block_[k] != last_block) cost += call_freq_[k], last_block = call_block_[k];
                 }
             iv.save_cost = cost;
+            if constexpr (arch_info.arch == Arch::A64) {
+                i32 root = iv.parent >= 0 ? iv.parent : i32(v);
+                if (usize(root) < inst_of_.size() && inst_of_[root] && is_vec_ty(inst_of_[root]->ty)) {
+                    if (crosses) iv.allowed &= ~(RegMask{0xFF} << (32 + 8));
+                    else iv.allowed |= (RegMask{0xFF} << (32 + 8));
+                }
+            }
         }
     }
 

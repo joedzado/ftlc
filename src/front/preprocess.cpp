@@ -297,6 +297,7 @@ static bool known_system_header(StringView name) {
         "glob.h", "pwd.h", "grp.h", "utime.h", "netdb.h", "syslog.h", "regex.h", "iconv.h", "langinfo.h", "nl_types.h",
         "search.h", "wordexp.h", "cpuid.h", "elf.h", "link.h", "immintrin.h", "x86intrin.h", "x86gprintrin.h", "mmintrin.h",
         "emmintrin.h", "xmmintrin.h", "smmintrin.h", "tmmintrin.h", "nmmintrin.h", "pmmintrin.h", "wmmintrin.h",
+        "arm_neon.h",
         "stdc-predef.h", "features.h", "execinfo.h", "ucontext.h", "sys/ucontext.h", "err.h", "ftw.h", "paths.h", "sysexits.h",
         "ifaddrs.h", "mntent.h", "utmp.h", "values.h", "sys/types.h", "sys/time.h", "sys/stat.h", "sys/wait.h",
         "sys/mman.h", "sys/socket.h", "sys/epoll.h", "sys/eventfd.h", "sys/ioctl.h", "sys/resource.h",
@@ -1378,10 +1379,58 @@ struct Preprocessor {
     "_mm512_mask_cmp_ps_mask(k, a, b, p) ((__mmask16)((k) & _mm512_cmp_ps_mask(a, b, p)))\n"
     "_mm512_mask_cmp_pd_mask(k, a, b, p) ((__mmask8)((k) & _mm512_cmp_pd_mask(a, b, p)))\n"
     "_mm512_permutex_pd(a, n) __ftl_vk1(__m512d, __m512d, __FTL_Z | __FTL_W | __FTL_E3A(0x01) | __FTL_EIMM((int)(n)), a)\n";
+    static constexpr const char* neon_imm_macros =
+        "vextq_u8(a, b, n) ({ uint8x16_t __a = (a), __b = (b), __r; __builtin_ftl_vnop2(0x6E000000L | ((long)((n) & 15) << 11), &__r, &__a, &__b); __r; })\n"
+        "vextq_s8(a, b, n) ({ int8x16_t __a = (a), __b = (b), __r; __builtin_ftl_vnop2(0x6E000000L | ((long)((n) & 15) << 11), &__r, &__a, &__b); __r; })\n"
+        "vshlq_n_u8(a, n) ({ uint8x16_t __a = (a), __r; __builtin_ftl_vnop1(0x4F085400L | ((long)((n) & 7) << 16), &__r, &__a); __r; })\n"
+        "vshlq_n_u16(a, n) ({ uint16x8_t __a = (a), __r; __builtin_ftl_vnop1(0x4F105400L | ((long)((n) & 15) << 16), &__r, &__a); __r; })\n"
+        "vshrq_n_u8(a, n) ({ uint8x16_t __a = (a), __r; __builtin_ftl_vnop1(0x6F000400L | ((long)(16 - (n)) << 16), &__r, &__a); __r; })\n"
+        "vshr_n_u8(a, n) ({ uint8x8_t __a = (a), __out; __ftl_nv128 __va = __ftl_nv_from64(&__a), __vr; __builtin_ftl_vnop1(0x2F000400L | ((long)(16 - (n)) << 16), &__vr, &__va); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vsli_n_u8(d, a, n) ({ uint8x8_t __d = (d), __a = (a), __out; __ftl_nv128 __vd = __ftl_nv_from64(&__d), __va = __ftl_nv_from64(&__a), __vr; __builtin_ftl_vnop3(0x2F085400L | ((long)((n) & 7) << 16), &__vr, &__vd, &__va, &__va); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vshrq_n_u16(a, n) ({ uint16x8_t __a = (a), __r; __builtin_ftl_vnop1(0x6F000400L | ((long)(32 - (n)) << 16), &__r, &__a); __r; })\n"
+        "vshr_n_u32(a, n) ({ uint32x2_t __a = (a), __out; __ftl_nv128 __va = __ftl_nv_from64(&__a), __vr; __builtin_ftl_vnop1(0x2F000400L | ((long)(64 - (n)) << 16), &__vr, &__va); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vshll_n_u16(a, n) ({ uint16x4_t __a = (a); uint32x4_t __r; __ftl_nv128 __va = __ftl_nv_from64(&__a); __builtin_ftl_vnop1(0x2F10A400L | ((long)(n) << 16), &__r, &__va); __r; })\n"
+        "vshrn_n_u16(a, n) ({ uint16x8_t __a = (a); uint8x8_t __out; __ftl_nv128 __vr; __builtin_ftl_vnop1(0x0F008400L | ((long)(16 - (n)) << 16), &__vr, &__a); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vgetq_lane_u8(a, lane) ({ uint8x16_t __a = (a); (unsigned char)__builtin_ftl_vnint(0x0E013C00L | ((long)((lane) & 15) << 17), &__a); })\n"
+        "vgetq_lane_s8(a, lane) ({ int8x16_t __a = (a); (signed char)__builtin_ftl_vnint(0x0E013C00L | ((long)((lane) & 15) << 17), &__a); })\n"
+        "vgetq_lane_u16(a, lane) ({ uint16x8_t __a = (a); (unsigned short)__builtin_ftl_vnint(0x0E023C00L | ((long)((lane) & 7) << 18), &__a); })\n"
+        "vgetq_lane_s16(a, lane) ({ int16x8_t __a = (a); (short)__builtin_ftl_vnint(0x0E023C00L | ((long)((lane) & 7) << 18), &__a); })\n"
+        "vgetq_lane_u32(a, lane) ({ uint32x4_t __a = (a); (unsigned int)__builtin_ftl_vnint(0x0E043C00L | ((long)((lane) & 3) << 19), &__a); })\n"
+        "vgetq_lane_s32(a, lane) ({ int32x4_t __a = (a); (int)__builtin_ftl_vnint(0x0E043C00L | ((long)((lane) & 3) << 19), &__a); })\n"
+        "vgetq_lane_u64(a, lane) ({ uint64x2_t __a = (a); (unsigned long long)__builtin_ftl_vnint(0x4E083C00L | ((long)((lane) & 1) << 20), &__a); })\n"
+        "vgetq_lane_s64(a, lane) ({ int64x2_t __a = (a); (long long)__builtin_ftl_vnint(0x4E083C00L | ((long)((lane) & 1) << 20), &__a); })\n"
+        "vget_lane_u64(a, lane) ({ uint64x1_t __a = (a); unsigned long long __u; __builtin_memcpy(&__u, &__a, 8); __u; })\n"
+        "vsetq_lane_u32(val, a, lane) ({ uint32x4_t __a = (a), __r; __builtin_ftl_vnins(0x4E041C00L | ((long)((lane) & 3) << 19), &__r, &__a, (unsigned int)(val)); __r; })\n"
+        "vsetq_lane_u64(val, a, lane) ({ uint64x2_t __a = (a), __r; __builtin_ftl_vnins(0x4E081C00L | ((long)((lane) & 1) << 20), &__r, &__a, (unsigned long long)(val)); __r; })\n"
+        "vextq_u64(a, b, n) ({ uint64x2_t __a = (a), __b = (b), __r; __builtin_ftl_vnop2(0x6E000000L | ((long)(((n) & 1) * 8) << 11), &__r, &__a, &__b); __r; })\n"
+        "vshlq_n_u32(a, n) ({ uint32x4_t __a = (a), __r; __builtin_ftl_vnop1(0x4F205400L | ((long)((n) & 31) << 16), &__r, &__a); __r; })\n"
+        "vshrq_n_u32(a, n) ({ uint32x4_t __a = (a), __r; __builtin_ftl_vnop1(0x6F000400L | ((long)(64 - (n)) << 16), &__r, &__a); __r; })\n"
+        "vshrq_n_u64(a, n) ({ uint64x2_t __a = (a), __r; __builtin_ftl_vnop1(0x6F000400L | ((long)(128 - (n)) << 16), &__r, &__a); __r; })\n"
+        "vsriq_n_u32(d, a, n) ({ uint32x4_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F004400L | ((long)(64 - (n)) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsliq_n_u8(d, a, n) ({ uint8x16_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F085400L | ((long)((n) & 7) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsli_n_u16(d, a, n) ({ uint16x4_t __d = (d), __a = (a), __out; __ftl_nv128 __vd = __ftl_nv_from64(&__d), __va = __ftl_nv_from64(&__a), __vr; __builtin_ftl_vnop3(0x2F105400L | ((long)((n) & 15) << 16), &__vr, &__vd, &__va, &__va); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vsliq_n_u16(d, a, n) ({ uint16x8_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F105400L | ((long)((n) & 15) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsliq_n_u32(d, a, n) ({ uint32x4_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F205400L | ((long)((n) & 31) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsraq_n_u8(d, a, n) ({ uint8x16_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F001400L | ((long)(16 - (n)) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsraq_n_u16(d, a, n) ({ uint16x8_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F001400L | ((long)(32 - (n)) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsraq_n_u32(d, a, n) ({ uint32x4_t __d = (d), __a = (a), __r; __builtin_ftl_vnop3(0x6F001400L | ((long)(64 - (n)) << 16), &__r, &__d, &__a, &__a); __r; })\n"
+        "vsra_n_u16(d, a, n) ({ uint16x4_t __d = (d), __a = (a), __out; __ftl_nv128 __vd = __ftl_nv_from64(&__d), __va = __ftl_nv_from64(&__a), __vr; __builtin_ftl_vnop3(0x2F001400L | ((long)(32 - (n)) << 16), &__vr, &__vd, &__va, &__va); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vget_lane_u8(a, lane) ({ uint8x8_t __a = (a); __ftl_nv128 __va = __ftl_nv_from64(&__a); (unsigned char)__builtin_ftl_vnint(0x0E013C00L | ((long)((lane) & 7) << 17), &__va); })\n"
+        "vsetq_lane_u8(val, a, lane) ({ uint8x16_t __a = (a), __r; __builtin_ftl_vnins(0x4E011C00L | ((long)((lane) & 15) << 17), &__r, &__a, (unsigned char)(val)); __r; })\n"
+        "vdupq_laneq_u8(a, lane) ({ uint8x16_t __a = (a), __r; __builtin_ftl_vnop1(0x4E010400L | ((long)((lane) & 15) << 17), &__r, &__a); __r; })\n"
+        "vld2q_u8(p) ({ uint8x16x2_t __r; __builtin_ftl_vnldn(2, &__r, (p)); __r; })\n"
+        "vld3q_u8(p) ({ uint8x16x3_t __r; __builtin_ftl_vnldn(3, &__r, (p)); __r; })\n"
+        "vld4q_u8(p) ({ uint8x16x4_t __r; __builtin_ftl_vnldn(4, &__r, (p)); __r; })\n"
+        "vst2q_s8(p, v) ({ int8x16x2_t __v = (v); __builtin_ftl_vnst2v((p), &__v.val[0], &__v.val[1]); })\n"
+        "vst3q_u8(p, v) ({ uint8x16x3_t __v = (v); __builtin_ftl_vnst3v((p), &__v.val[0], &__v.val[1], &__v.val[2]); })\n"
+        "vst4q_u8(p, v) ({ uint8x16x4_t __v = (v); __builtin_ftl_vnst4v((p), &__v.val[0], &__v.val[1], &__v.val[2], &__v.val[3]); })\n"
+        "vshrn_n_u32(a, n) ({ uint32x4_t __a = (a); uint16x4_t __out; __ftl_nv128 __vr; __builtin_ftl_vnop1(0x0F008400L | ((long)(32 - (n)) << 16), &__vr, &__a); __ftl_nv_store64(&__out, __vr); __out; })\n"
+        "vshrn_n_u64(a, n) ({ uint64x2_t __a = (a); uint32x2_t __out; __ftl_nv128 __vr; __builtin_ftl_vnop1(0x0F008400L | ((long)(64 - (n)) << 16), &__vr, &__a); __ftl_nv_store64(&__out, __vr); __out; })\n";
     static constexpr const char* alt_token_macros =
         "and &&\nand_eq &=\nbitand &\nbitor |\ncompl ~\nnot !\nnot_eq !=\nor ||\nor_eq |=\nxor ^\nxor_eq ^=\n";
     void predefine_core() {
         if constexpr (target_has_x86_vector_ops) fn_macros(avx512_imm_macros);
+        if constexpr (arch_info.arch == Arch::A64) fn_macros(neon_imm_macros);
         fn_macros("CMSG_ALIGN(len) (((len) + 7) & ~7ul)\n"
                       "CMSG_SPACE(len) (CMSG_ALIGN(len) + CMSG_ALIGN(sizeof(struct cmsghdr)))\n"
                       "CMSG_LEN(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))\n"

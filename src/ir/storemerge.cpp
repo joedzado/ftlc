@@ -677,9 +677,11 @@ bool combine_byte_stores(Function& f) {
             const StorePiece& p = run[ord[k]];
             be = p.bytes == 1 && p.sh == hi.sh + 8 * (hi.off - p.off);
         }
+        bool hswap = !le && !be && n == 2 && total == 4 && lo.bytes == 2 && hi.bytes == 2
+                  && hi.off == lo.off + 2 && lo.sh == hi.sh + 16;
         Inst* root = lo.root;
         i64 sh = le ? lo.sh : hi.sh, width = root->ty == Ty::I64 ? 64 : 32;
-        if ((le || be) && (total == 2 || total == 4 || total == 8) && sh + 8 * total <= width) {
+        if ((le || be || hswap) && (total == 2 || total == 4 || total == 8) && sh + 8 * total <= width) {
             Inst* last = run[n - 1].store;
             usize at = b->index_of(last);
             auto ib = IRBuilder(f).at_index(b, at);
@@ -687,7 +689,9 @@ bool combine_byte_stores(Function& f) {
             Inst* v = root;
             if (sh) v = ib.make(Op::Shr, root->ty, {v, ib.constant(root->ty, sh)});
             if (v->ty != ty) v = ib.make(Op::Trunc, ty, {v});
-            if (!le) {
+            if (hswap) {
+                v = ib.make(Op::Rotl, Ty::I32, {v, ib.constant(Ty::I32, 16)});
+            } else if (!le) {
                 v = ib.make(Op::Bswap, ty, {v});
                 if (total * 8 < (ty == Ty::I64 ? 64 : 32)) v = ib.make(Op::Shr, ty, {v, ib.constant(ty, 32 - 8 * total)});
             }

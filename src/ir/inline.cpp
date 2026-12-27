@@ -1490,6 +1490,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             for (const Block* b : f->blocks) max_count = max(max_count, b->count);
     const u64 hot_count = max_count ? max<u64>(max_count / 64, 1) : ~u64{0};
     auto zmm_inst = [](const Inst* i) {
+        if constexpr (!target_has_x86_vector_ops) return false;
         return i->ty == Ty::V512 || i->mem == Ty::V512
             || (i->op == Op::VMem && i->ops.size() > 1 && !is_vec_ty(i->ops[1]->ty))
             || (i->op == Op::VOp && x86_vop_is_evex(i->imm));
@@ -1661,8 +1662,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         };
         size_of[k] = code_size(*f, !vector_only) + kept_strlen() + f->late_size;
         if (!vector_only && size_of[k] > inline_limit
-            && size_of[k] <= (f->declared_inline ? const_arg_inline_limit : single_site_limit)
-            && scalarize_small_locals(*f)) {
+            && ((size_of[k] <= (f->declared_inline ? const_arg_inline_limit : single_site_limit)
+                 && scalarize_small_locals(*f))
+                || (intrinsic[k] && size_of[k] <= 8000 && sroa(*f)))) {
+            eliminate_dead_code(*f);
             number_blocks(*f);
             size_of[k] = code_size(*f) + kept_strlen() + f->late_size;
         }
@@ -2146,6 +2149,18 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                             && live_sites(g) == 1 && gs > single_site_limit && gs <= single_site_loop_limit
                             && !g->is_runtime && has_cycle(*g) && loop_callee_fits(c)
                             && live_f + live_across(*g, nullptr) <= loop_callee_pressure_limit);
+                auto in_unpruned_switch = [](const Block* b) {
+                    return b->preds.size() == 1 && b->preds[0]->terminator()
+                        && b->preds[0]->terminator()->op == Op::Switch
+                        && !b->preds[0]->terminator()->ops[0]->is_const();
+                };
+                if (!ok && !vector_only && !recursive[gi] && !recursive[id(f)] && !g->is_runtime && !f->is_runtime
+                    && ((intrinsic[gi] && live_sites(g) <= 2) || (g->fnptr_thunk && !in_unpruned_switch(c->block)))
+                    && gs <= single_site_loop_limit && size < cap && any_of(c->ops, [](const Inst* o) {
+                           while (o->op == Op::Copy) o = o->ops[0];
+                           return o->op == Op::Alloca;
+                       }))
+                    ok = true;
                 bool ai_chain = ai_wrapper[gi] && f->always_inline && gs <= ai_wrapper_limit;
                 if (!ok && !vector_only && (g->always_inline || ai_chain) && !recursive[gi] && gs <= always_attr_limit
                     && size < always_attr_caller_cap)

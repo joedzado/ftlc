@@ -22,7 +22,9 @@ class ExtFolder {
         constexpr u64 hi = FTL_EXT_OPS(op_bit_hi) | op_bit_hi(Op::Store);
         for (Inst* i : insts_of(f_))
             if (op_in(i->op, lo, hi)
-                && (i->op != Op::Store || ((i->mem == Ty::I8 || i->mem == Ty::I16) && is_ext(i->ops[1]->op))))
+                && (i->op != Op::Store
+                    || ((i->mem == Ty::I8 || i->mem == Ty::I16)
+                        && (is_ext(i->ops[1]->op) || (i->ops[1]->op == Op::And && i->ops[1]->ops[1]->is_const())))))
                 work_.push_back(i);
         if (work_.empty()) return false;
         n_ = usize(f_.next_id);
@@ -142,6 +144,24 @@ class ExtFolder {
             case Op::VOp: {
                 int lanes = x86_vop_mask_lanes(i->imm);
                 return lanes && lanes < 64 ? F & ~((1ull << lanes) - 1) : 0;
+            }
+            case Op::VToInt: {
+                if (arch_info.arch == Arch::A64) {
+                    u32 mode = u32((u64(i->imm) >> 32) & 7);
+                    if (mode == 6) {
+                        u32 sz = u32((u64(i->imm) >> 35) & 3);
+                        if (sz < 3) return F & ~((1ull << (8u << sz)) - 1);
+                    } else if (mode == 5) {
+                        u32 insn = u32(i->imm);
+                        if ((insn & 0xBFE0FC00u) == 0x0E003C00u) {
+                            u32 imm5 = (insn >> 16) & 31;
+                            if (imm5 & 1) return F & ~0xffull;
+                            if (imm5 & 2) return F & ~0xffffull;
+                            if (imm5 & 4) return F & ~0xffffffffull;
+                        }
+                    }
+                }
+                return 0;
             }
             case Op::ZExt: return c(0) | 0xffffffff00000000ull;
             case Op::SExt: return c(0) >> 31 & 1 ? c(0) | 0xffffffff00000000ull : c(0) & 0x7fffffffull;
@@ -282,10 +302,17 @@ class ExtFolder {
             rep.resolve_ops(i);
             if (i->op == Op::Store && (i->mem == Ty::I8 || i->mem == Ty::I16) && i->ops.size() == 2) {
                 Inst* v = i->ops[1];
-                while (v->ty == Ty::I32 && v->ops.size() == 1 && v->ops[0]->ty == Ty::I32
-                       && ((i->mem == Ty::I8 && (v->op == Op::SExt8 || v->op == Op::ZExt8))
-                           || v->op == Op::SExt16 || v->op == Op::ZExt16))
-                    v = v->ops[0];
+                u64 need = i->mem == Ty::I8 ? 0xffull : 0xffffull;
+                while (v->ty == Ty::I32) {
+                    if (v->ops.size() == 1 && v->ops[0]->ty == Ty::I32
+                        && ((i->mem == Ty::I8 && (v->op == Op::SExt8 || v->op == Op::ZExt8))
+                            || v->op == Op::SExt16 || v->op == Op::ZExt16))
+                        v = v->ops[0];
+                    else if (v->op == Op::And && v->ops[1]->is_const() && (u64(v->ops[1]->imm) & need) == need)
+                        v = v->ops[0];
+                    else
+                        break;
+                }
                 if (v != i->ops[1]) {
                     stripped.push_back(i->ops[1]);
                     set_operand(i, 1, v);
