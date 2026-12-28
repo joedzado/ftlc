@@ -125,13 +125,13 @@ struct AddrForm {
     f.off = off;
     if (a->op == Op::Add && a->ty == Ty::I64) {
         for (int s = 0; s < 2; ++s) {
-            Inst* m = a->ops[s];
+            auto [m, mo] = base_offset(a->ops[s]);
             if ((m->op != Op::Mul && m->op != Op::Shl) || !m->ops[1]->is_const()) continue;
             i64 c = m->ops[1]->imm;
             i64 sc = m->op == Op::Mul ? max<i64>(c, 0) : c > 0 && c < 32 ? i64{1} << c : 0;
             if (sc) {
                 auto [p, po] = base_offset(a->ops[1 - s]);
-                f.base = p, f.off += po;
+                f.base = p, f.off += po + mo;
                 f.idx = m->ops[0];
                 f.scale = sc;
                 return f;

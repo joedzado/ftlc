@@ -1402,13 +1402,21 @@ bool load_through_alloca_phis(Function& f) {
             auto [p, off] = base_offset(i->ops[0], true, 1);
             if (p->op != Op::Phi || p->block != b) continue;
             bool ok = p->ops.size() == b->preds.size();
-            bool all_allocas = true;
-            for (Inst* a : p->ops)
-                all_allocas = all_allocas && a->op == Op::Alloca && within(off, ty_size(i->mem), 0, a->imm);
-            ok = ok && (off == 0 || all_allocas);
-            for (usize e = 0; ok && !all_allocas && e < p->ops.size(); ++e) {
+            bool all_allocas = true, any_alloca = false, single_succ = true;
+            for (usize e = 0; e < p->ops.size(); ++e) {
+                Inst* a = p->ops[e];
+                bool is_a = a->op == Op::Alloca && within(off, ty_size(i->mem), 0, a->imm);
+                all_allocas = all_allocas && is_a;
+                any_alloca = any_alloca || is_a;
                 Block* pred = b->preds[e];
-                ok = !pred->insts.empty() && loadable_choice(p->ops[e], i->mem, i->ty, pred, pred->insts.size() - 1);
+                if (pred == b || pred->succs.size() != 1 || pred->insts.empty()) single_succ = false;
+            }
+            if (!(ok && any_alloca && single_succ)) {
+                ok = ok && (off == 0 || all_allocas);
+                for (usize e = 0; ok && !all_allocas && e < p->ops.size(); ++e) {
+                    Block* pred = b->preds[e];
+                    ok = !pred->insts.empty() && loadable_choice(p->ops[e], i->mem, i->ty, pred, pred->insts.size() - 1);
+                }
             }
             if (!ok) continue;
             Vec<Inst*> loads;
@@ -1416,7 +1424,10 @@ bool load_through_alloca_phis(Function& f) {
                 Block* pred = b->preds[e];
                 usize at = pred->insts.size() - 1;
                 Inst* a = p->ops[e];
-                if (off) a = IRBuilder(f).at(pred, at).offset(a, off);
+                if (off) {
+                    a = IRBuilder(f).at(pred, at).offset(a, off);
+                    at = pred->insts.size() - 1;
+                }
                 loads.push_back(load_choice(f, i->ty, i->mem, i->mem_signed, i->tbaa, a, pred, at));
             }
             i->op = Op::Phi;

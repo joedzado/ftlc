@@ -109,9 +109,15 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
                     loads.push_back(i);
             }
     if (!ok || loads.empty()) return false;
+    Inst* init_iv = iv->ops[pred_index(h, pre)];
+    i64 init_off = 0;
+    bool safe_first = at.base->op == Op::Alloca && init_iv->is_const()
+        && !__builtin_mul_overflow(at.scale, init_iv->imm, &init_off)
+        && !__builtin_add_overflow(at.off - dist, init_off, &init_off)
+        && within(init_off, w, 0, at.base->imm);
     Vec<u8> stops;
     Vec<Block*> exiting = exiting_blocks(body, inside);
-    if (none_of(loads, [&](const Inst* l) { return runs_first(l, h, body, latches, exiting, stops); }))
+    if (!safe_first && none_of(loads, [&](const Inst* l) { return runs_first(l, h, body, latches, exiting, stops); }))
         return false;
     for (Block* x : body)
         for (Inst* i : x->insts)
@@ -138,13 +144,14 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
             for (Inst* i : x->insts)
                 if (i->op == Op::Store && contains(stores, i)) v = i->ops[1];
             out[x] = v;
-            for (Block* s : x->succs) ok = ok && (inside(s) || v);
+            for (Block* s : x->succs) ok = ok && (inside(s) || v || safe_first);
         }
         for (Block* l : latches) ok = ok && out[l];
     };
     walk(false);
     if (!ok) return false;
     walk(true);
+    if (pre->succs.size() != 1) pre = dedicated_preheader(f, h, pre);
     Inst* phi = carried_phi(f, h, pre, iv, at, at.off - dist, ty, loads[0]->tbaa, inside,
                             [&](Block* p) { return out[p]; });
     if (vty != ty) {
@@ -248,7 +255,7 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
         for (Block* p : h->preds)
             if (is_back_edge(h, p)) latches.push_back(p);
             else pre = p, ++outside;
-        if (latches.empty() || outside != 1 || pre->succs.size() != 1) continue;
+        if (latches.empty() || outside != 1) continue;
         constexpr usize limit = 40, forward_limit = 160;
         for (Block* x : body) in_loop[x->id] = 0;
         body.assign(1, h);
@@ -263,16 +270,18 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
             size += x->insts.size();
             for (Block* p : x->preds) work.push_back(p);
         }
-        auto inside = [&](const Block* b) { return in_loop[b->id] != 0; };
+        auto inside = [&](const Block* b) { return usize(b->id) < in_loop.size() && in_loop[b->id] != 0; };
         auto outside_def = [&](const Inst* v) { return !v->block || !inside(v->block); };
         if (reuse_only) {
-            if (size <= forward_limit) changed |= reuse_carried_loads(f, h, pre, latches, body, inside, outside_def);
+            if (pre->succs.size() == 1 && size <= forward_limit)
+                changed |= reuse_carried_loads(f, h, pre, latches, body, inside, outside_def);
             continue;
         }
         if (size > forward_limit) continue;
         sort(body, [](Block* a, Block* b) { return a->rpo < b->rpo; });
         changed |= forward_carried_store(f, h, pre, latches, body, inside, outside_def);
-        if (size > limit) continue;
+        if (f.blocks.size() > in_loop.size()) in_loop.resize(f.blocks.size(), 0);
+        if (pre->succs.size() != 1 || size > limit) continue;
         Vec<Block*> exiting = exiting_blocks(body, inside);
         bool inner_loop = false;
         for (Block* x : body)

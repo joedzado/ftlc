@@ -157,7 +157,7 @@ void collect_inline_notes(bool on);
 Vec<InlineNote> take_inline_notes();
 void cleanup_function(const Module& m, Function& f);
 bool scalarize_small_locals(Function& f);
-bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64& out, bool decide);
+bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64& out, bool decide, bool truthy = false);
 bool duplicate_small_joins(Function& f);
 bool fold_edge_decided_compares(Function& f, Vec<Block*>* joins = nullptr);
 bool fold_dominated_branches(Function& f, bool null_facts, bool* signs = nullptr);

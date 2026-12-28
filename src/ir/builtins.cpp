@@ -595,9 +595,106 @@ bool lower_mem_builtins(Function& f) {
     return any;
 }
 
+static bool is_small_var_memcpy(const Inst* i) {
+    if (i->ops.size() != 3 || i->callee->params.size() != 3 || i->callee->user_body) return false;
+    if (i->callee->name != "memcpy" || i->ops[2]->is_const()) return false;
+    const Inst* d = i->ops[0];
+    if (d->op != Op::Alloca || d->imm != 8) return false;
+    const Inst* n = i->ops[2];
+    if (n->op != Op::And || n->ops.size() != 2) return false;
+    const Inst* mask = n->ops[1]->is_const() ? n->ops[1] : n->ops[0]->is_const() ? n->ops[0] : nullptr;
+    return mask && mask->imm >= 0 && mask->imm <= 7;
+}
+
+static bool lower_small_var_memcpy(Function& f, Inst* c) {
+    if (!is_small_var_memcpy(c)) return false;
+    Inst* d = c->ops[0];
+    Inst* s = c->ops[1];
+    Inst* n = c->ops[2];
+    Block* b = c->block;
+    usize k = b->index_of(c);
+    Block* tail = f.new_block();
+    tail->count = b->count;
+    tail->set_insts(Vec<Inst*>(b->insts.begin() + k, b->insts.end()));
+    for (Inst* i : tail->insts) i->block = tail;
+    b->truncate(k);
+    tail->succs = b->succs.list();
+    for (Block* x : tail->succs) x->preds.replace(b, tail);
+    b->succs = BlockList{};
+
+    IRBuilder ib0 = IRBuilder(f).at_end(b);
+    Inst* n64 = n->ty == Ty::I64 ? n : ib0.make(Op::ZExt, Ty::I64, {n});
+    Inst* zero64 = ib0.constant(Ty::I64, 0);
+
+    // Stage 4: copy 4 bytes if (n & 4)
+    Inst* has4 = ib0.make(Op::And, Ty::I64, {n64, ib0.constant(Ty::I64, 4)});
+    Block* b4 = f.new_block();
+    Block* m4 = f.new_block();
+    b4->count = m4->count = b->count;
+    ib0.branch(has4, b4, m4);
+    IRBuilder ib4 = IRBuilder(f).at_end(b4);
+    Inst* ld4 = ib4.load(Ty::I32, Ty::I32, s);
+    Inst* v4 = ib4.make(Op::ZExt, Ty::I64, {ld4});
+    Inst* p4 = ib4.offset(s, 4);
+    Inst* sh4 = ib4.constant(Ty::I64, 32);
+    ib4.branch(nullptr, m4);
+
+    IRBuilder ibm4 = IRBuilder(f).at_end(m4);
+    Inst* val = ibm4.make(Op::Phi, Ty::I64, {zero64, v4});
+    Inst* ptr = ibm4.make(Op::Phi, s->ty, {s, p4});
+    Inst* sh = ibm4.make(Op::Phi, Ty::I64, {zero64, sh4});
+
+    // Stage 2: copy 2 bytes if (n & 2)
+    Inst* has2 = ibm4.make(Op::And, Ty::I64, {n64, ibm4.constant(Ty::I64, 2)});
+    Block* b2 = f.new_block();
+    Block* m2 = f.new_block();
+    b2->count = m2->count = b->count;
+    ibm4.branch(has2, b2, m2);
+    IRBuilder ib2 = IRBuilder(f).at_end(b2);
+    Inst* ld2 = ib2.load(Ty::I32, Ty::I16, ptr);
+    Inst* z2 = ib2.make(Op::ZExt, Ty::I64, {ld2});
+    Inst* v2 = ib2.make(Op::Or, Ty::I64, {val, ib2.make(Op::Shl, Ty::I64, {z2, sh})});
+    Inst* p2 = ib2.offset(ptr, 2);
+    Inst* sh2 = ib2.make(Op::Add, Ty::I64, {sh, ib2.constant(Ty::I64, 16)});
+    ib2.branch(nullptr, m2);
+
+    IRBuilder ibm2 = IRBuilder(f).at_end(m2);
+    val = ibm2.make(Op::Phi, Ty::I64, {val, v2});
+    ptr = ibm2.make(Op::Phi, s->ty, {ptr, p2});
+    sh = ibm2.make(Op::Phi, Ty::I64, {sh, sh2});
+
+    // Stage 1: copy 1 byte if (n & 1)
+    Inst* has1 = ibm2.make(Op::And, Ty::I64, {n64, ibm2.constant(Ty::I64, 1)});
+    Block* b1 = f.new_block();
+    Block* m1 = f.new_block();
+    b1->count = m1->count = b->count;
+    ibm2.branch(has1, b1, m1);
+    IRBuilder ib1 = IRBuilder(f).at_end(b1);
+    Inst* ld1 = ib1.load(Ty::I32, Ty::I8, ptr);
+    Inst* z1 = ib1.make(Op::ZExt, Ty::I64, {ld1});
+    Inst* v1 = ib1.make(Op::Or, Ty::I64, {val, ib1.make(Op::Shl, Ty::I64, {z1, sh})});
+    ib1.branch(nullptr, m1);
+
+    IRBuilder ibm1 = IRBuilder(f).at_end(m1);
+    val = ibm1.make(Op::Phi, Ty::I64, {val, v1});
+    Inst* old = ibm1.load(Ty::I64, Ty::I64, d);
+    Inst* bits = ibm1.make(Op::Shl, Ty::I64, {n64, ibm1.constant(Ty::I64, 3)});
+    Inst* keep = ibm1.make(Op::Shl, Ty::I64, {ibm1.constant(Ty::I64, -1), bits});
+    Inst* merged = ibm1.make(Op::Or, Ty::I64, {ibm1.make(Op::And, Ty::I64, {old, keep}), val});
+    ibm1.store(Ty::I64, d, merged);
+    ibm1.branch(nullptr, tail);
+
+    if (c->ty != Ty::None) {
+        call_becomes(c, Op::Copy, {d});
+    } else {
+        tail->erase_at(0);
+    }
+    return true;
+}
+
 bool lower_builtin_calls(const Module& m, Function& f) {
     bool any = false;
-    Vec<Inst*> memcmps, strcmps, tested;
+    Vec<Inst*> memcmps, strcmps, tested, var_memcpys;
     Function* fd_write = nullptr;
     Replacer rep(f);
     for (Block* b : f.blocks)
@@ -716,10 +813,12 @@ bool lower_builtin_calls(const Module& m, Function& f) {
                 }
             }
             if (lower_mem_call(f, b, k, i, rep, true)) any = true;
+            else if (is_small_var_memcpy(i)) var_memcpys.push_back(i);
         }
     if (any) rep.apply(f);
     if (!memcmps.empty() && lower_small_memcmp(m, f, memcmps)) any = true;
     for (usize k = strcmps.size(); k-- > 0;) any |= lower_literal_strcmp(m, f, strcmps[k]);
+    for (Inst* c : var_memcpys) any |= lower_small_var_memcpy(f, c);
     if (!tested.empty() && lower_zero_tested_string_calls(m, f, tested)) any = true;
     return any;
 }

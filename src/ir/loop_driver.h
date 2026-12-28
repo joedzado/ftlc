@@ -19,6 +19,8 @@ static const Inst* object_root(const Function& f, const Inst* p) {
         if (p->op != Op::Add || p->ty != Ty::I64 || p->int_addr) break;
         if (scaled(p->ops[1]) && !scaled(p->ops[0])) p = p->ops[0];
         else if (scaled(p->ops[0]) && !scaled(p->ops[1])) p = p->ops[1];
+        else if (p->ops[0]->op == Op::Alloca && p->ops[1]->op != Op::Alloca) p = p->ops[0];
+        else if (p->ops[1]->op == Op::Alloca && p->ops[0]->op != Op::Alloca) p = p->ops[1];
         else break;
     }
     if (p->op == Op::Arg) return usize(p->imm) < f.restrict_params.size() && f.restrict_params[p->imm] ? p : nullptr;

@@ -322,13 +322,13 @@ static bool held_on_entry(const Inst* h, Op op, const Inst* n) {
     return true;
 }
 
-bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64& out, bool decide) {
+bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64& out, bool decide, bool truthy) {
     if (v->op == Op::Const) return out = v->imm, true;
     if (!defined_in(b, v)) {
         if (!decide) return false;
         int r = int_compare(v) ? decided_on_edge(b, q, v, v->op, v->ops[0], v->ops[1])
                                : decided_on_edge(b, q, v, v->op, nullptr, nullptr);
-        if (r == 1 && !is_compare(v->op)) return false;
+        if (r == 1 && !is_compare(v->op) && !(truthy && depth == 0)) return false;
         return r >= 0 && (out = r, true);
     }
     if (depth > 6) return false;
@@ -565,9 +565,118 @@ static bool copy_joins_into_deciding_preds(Function& f, const Vec<Block*>& joins
     return any;
 }
 
+static bool fuse_same_cond_diamonds(Function& f) {
+    bool any = false;
+    bool progress = true;
+    UnorderedSet<const Block*> dead;
+    while (progress) {
+        progress = false;
+        for (Block* pred : f.blocks) {
+            if (dead.contains(pred) || pred->succs.size() != 2) continue;
+            Inst* pt = pred->terminator();
+            if (!pt || pt->op != Op::CondBr) continue;
+            Block* t1 = pred->succs[0];
+            Block* f1 = pred->succs[1];
+            if (t1 == f1 || t1 == pred || f1 == pred) continue;
+            if (t1->preds.size() != 1 || f1->preds.size() != 1) continue;
+            if (t1->succs.size() != 1 || f1->succs.size() != 1) continue;
+            Block* j1 = t1->succs[0];
+            if (f1->succs[0] != j1 || j1 == pred || j1 == t1 || j1 == f1) continue;
+            if (j1->preds.size() != 2 || j1->succs.size() != 2) continue;
+            Inst* jt = j1->terminator();
+            auto unwrap_nz = [](const Inst* x) {
+                return x->op == Op::Ne && x->ops.size() == 2 && x->ops[1]->is_const(0) ? x->ops[0] : x;
+            };
+            auto same_cond = [&](const Inst* a, const Inst* b) {
+                a = unwrap_nz(a);
+                b = unwrap_nz(b);
+                if (a == b) return true;
+                if (a->op != b->op || !is_compare(a->op) || a->ops.size() != 2 || b->ops.size() != 2) return false;
+                return a->ops[0] == b->ops[0] && a->ops[1]->is_const() && b->ops[1]->is_const()
+                    && a->ops[1]->imm == b->ops[1]->imm;
+            };
+            if (!jt || jt->op != Op::CondBr || !same_cond(pt->ops[0], jt->ops[0])) continue;
+            usize nphi = j1->count_leading(Op::Phi);
+            bool has_cmp = nphi + 2 == j1->insts.size() && j1->insts[nphi] == jt->ops[0];
+            if (nphi + 1 != j1->insts.size() && !has_cmp) continue;
+            Block* t2 = j1->succs[0];
+            Block* f2 = j1->succs[1];
+            if (t2 == f2 || t2 == j1 || f2 == j1 || t2 == pred || f2 == pred || t2 == t1 || f2 == f1) continue;
+            if (t2->preds.size() != 1 || f2->preds.size() != 1) continue;
+            if (t2->succs.size() != 1 || f2->succs.size() != 1) continue;
+            Block* j2 = t2->succs[0];
+            if (f2->succs[0] != j2 || j2 == j1 || j2 == t2 || j2 == f2 || j2->preds.size() != 2) continue;
+            usize ti1 = pred_index(j1, t1), fi1 = 1 - ti1;
+            usize ti2 = pred_index(j2, t2), fi2 = 1 - ti2;
+
+            // Replace uses of j1's phis inside t2/f2 and j2's phis with the arm-specific values.
+            auto subst = [&](Block* arm, usize idx) {
+                for (Inst* i : arm->insts)
+                    for (usize opi = 0; opi < i->ops.size(); ++opi)
+                        for (usize pi = 0; pi < nphi; ++pi)
+                            if (i->ops[opi] == j1->insts[pi]) set_operand(i, opi, j1->insts[pi]->ops[idx]);
+            };
+            subst(t2, ti1);
+            subst(f2, fi1);
+            for (Inst* i : j2->insts) {
+                if (i->op != Op::Phi) break;
+                for (usize pi = 0; pi < nphi; ++pi) {
+                    if (i->ops[ti2] == j1->insts[pi]) set_operand(i, ti2, j1->insts[pi]->ops[ti1]);
+                    if (i->ops[fi2] == j1->insts[pi]) set_operand(i, fi2, j1->insts[pi]->ops[fi1]);
+                }
+            }
+
+            // Splice t2 into t1 and f2 into f1 before their Br terminators.
+            auto splice_arm = [&](Block* dst, Block* src) {
+                Inst* dbr = dst->insts.back();
+                dst->insts.pop_back();
+                for (usize k = 0; k + 1 < src->insts.size(); ++k) {
+                    Inst* mv = src->insts[k];
+                    mv->block = dst;
+                    dst->insts.push_back(mv);
+                }
+                dst->insts.push_back(dbr);
+                dst->succs.replace(j1, j2);
+                src->insts.clear();
+                src->succs = BlockList{};
+                src->preds = BlockList{};
+                dead.insert(src);
+            };
+            splice_arm(t1, t2);
+            splice_arm(f1, f2);
+
+            // Retarget j2's predecessors from {t2, f2} to {t1, f1}.
+            j2->preds.replace(t2, t1);
+            j2->preds.replace(f2, f1);
+
+            // Move j1's phis into j2 with operands ordered to match j2->preds.
+            for (usize pi = nphi; pi-- > 0;) {
+                Inst* phi = j1->insts[pi];
+                Inst* vt = phi->ops[ti1];
+                Inst* vf = phi->ops[fi1];
+                set_operand(phi, ti2, vt);
+                set_operand(phi, fi2, vf);
+                phi->block = j2;
+                j2->insert_at(0, phi);
+            }
+            j1->insts.clear();
+            j1->succs = BlockList{};
+            j1->preds = BlockList{};
+            dead.insert(j1);
+            any = progress = true;
+        }
+    }
+    if (any) {
+        erase_if(f.blocks, [&](const Block* b) { return dead.contains(b); });
+        number_blocks(f);
+    }
+    return any;
+}
+
 bool thread_decided_branches(Function& f, bool copy_joins) {
+    bool fused = fuse_same_cond_diamonds(f);
     Vec<Block*> joins;
-    bool folded = fold_edge_decided_compares(f, copy_joins ? &joins : nullptr);
+    bool folded = fused | fold_edge_decided_compares(f, copy_joins ? &joins : nullptr);
     bool masked = !joins.empty() && copy_joins_into_deciding_preds(f, joins);
     folded |= masked;
     auto is_decision_block = [&](const Block* b) {
@@ -589,7 +698,7 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
             return false;
         const Inst* t = b->terminator();
         if (int r = masked ? masked_decided(b, q, t->ops[0]) : -1; r >= 0) return c = r, true;
-        if (value_on_edge(b, q, t->ops[0], 0, c, true)) return true;
+        if (value_on_edge(b, q, t->ops[0], 0, c, true, t->op == Op::CondBr)) return true;
         if (t->op != Op::Switch) return false;
         const Inst* v = t->ops[0];
         if (v->op == Op::Phi && defined_in(b, v)) v = v->ops[k];

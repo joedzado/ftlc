@@ -2484,6 +2484,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     && sites(g) <= member_sites && size < cap && !recursive[gi] && in_loop.contains(c)
                     && !site_cold())
                     ok = true;
+                if (!ok && !vector_only && g->in_class && !c->ops.empty() && c->ops[0]->op == Op::Alloca
+                    && gs <= loop_hinted_limit && sites(g) <= member_sites && size < cap && !recursive[gi]
+                    && !site_cold())
+                    ok = true;
                 if (!ok && !vector_only && local_args && gs <= loop_hinted_limit && size <= inline_limit
                     && local_sites[gi] <= local_copies && !g->tmpl_inst && !g->in_class && !recursive[gi] && !g->is_runtime
                     && !site_cold())

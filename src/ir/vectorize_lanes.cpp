@@ -1127,6 +1127,11 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
         refused_ = "a store that leaves holes in its record";
         if (!store_groups_full()) return false;
         if (c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < 32 / min_w_) return false;
+        for (const auto& a : acc_) {
+            if (a.inst->op != Op::Store) continue;
+            const Inst* r = object_root(f_, a.inst->ops[0]);
+            if (r && r->op == Op::Alloca && r->imm <= 16) return false;
+        }
         refused_ = "a store that later iterations may read";
         usize checks = 0;
         for (usize s = 0; s < acc_.size(); ++s) {

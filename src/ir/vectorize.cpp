@@ -1883,6 +1883,12 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         return ok;
     }
     bool fills_small_local(const Block* b, const CountedLoop& c) const {
+        if (any_of(b->insts, [&](const Inst* i) {
+                if (i->op != Op::Store) return false;
+                const Inst* r = object_root(f_, i->ops[0]);
+                return r && r->op == Op::Alloca && r->imm <= 16;
+            }))
+            return true;
         if (!c.start->is_const() || !c.bound->is_const() || const_span(c.start, c.bound) > 16) return false;
         return any_of(b->insts, [&](const Inst* i) {
             if (i->op != Op::Load && i->op != Op::Store) return false;
