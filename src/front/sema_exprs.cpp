@@ -2477,7 +2477,7 @@ Expr* Parser::ptr_offset(ExprKind op, Expr* p, Expr* idx) {
 }
 
 Expr* Parser::fold(Expr* e) {
-    auto placeholder = [](const Expr* x) { return x && x->is_vph(); };
+    auto placeholder = [](const Expr* x) { return x && x->vph(); };
     if (in_pattern_ && (placeholder(e->a) || placeholder(e->b))) return e;
     if ((e->kind == ExprKind::LogAnd || e->kind == ExprKind::LogOr) && e->a && e->b && e->ty->is_integer()) {
         Expr* a = fold(e->a);
