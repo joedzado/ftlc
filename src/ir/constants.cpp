@@ -113,12 +113,49 @@ bool fold_vector_constants(const Module& m, Function& f) {
     Vec<Inst*> found;
     Vec<const u8*> in;
     u8 out[64];
-    for (Block* b : f.blocks)
+    struct LocalBytes {
+        u8 data[16];
+        u16 mask = 0;
+    };
+    UnorderedMap<const Inst*, LocalBytes> loc;
+    for (Block* b : f.blocks) {
+        loc.clear();
         for (Inst* i : b->insts) {
+            if (i->op == Op::Call || i->op == Op::Syscall || i->op == Op::MemCopy || i->op == Op::VMem) {
+                loc.clear();
+                continue;
+            }
+            if (i->op == Op::Store && !i->lifetime) {
+                auto [a, off] = base_offset(i->ops[0], false, 1);
+                if (a->op == Op::Alloca && a->imm == 16) {
+                    u32 w = ty_size(i->mem);
+                    if (i->ops[1]->is_const() && w >= 1 && w <= 8 && off >= 0 && off + i64(w) <= 16) {
+                        LocalBytes& lb = loc[a];
+                        u64 v = u64(i->ops[1]->imm);
+                        for (u32 k = 0; k < w; ++k) {
+                            lb.data[off + k] = u8(v >> (8 * k));
+                            lb.mask |= u16(1u << (off + k));
+                        }
+                    } else {
+                        loc.erase(a);
+                    }
+                } else {
+                    loc.clear();
+                }
+                continue;
+            }
             if (!is_ivec_ty(i->ty)) continue;
             u32 size = ty_size(i->ty);
             bool ok = false;
-            if (i->op == Op::VConst) {
+            if (i->op == Op::Load && i->ty == Ty::V128 && i->mem == Ty::V128) {
+                auto [a, off] = base_offset(i->ops[0], false, 1);
+                if (a->op == Op::Alloca && off == 0) {
+                    if (auto it = loc.find(a); it != loc.end() && it->second.mask == 0xFFFFu) {
+                        std::memcpy(out, it->second.data, 16);
+                        ok = true;
+                    }
+                }
+            } else if (i->op == Op::VConst) {
                 std::memcpy(out, vconst_bytes(m, f, i), size);
                 ok = true;
             } else if (i->op == Op::Splat && (i->mem == Ty::I32 || i->mem == Ty::I64)
@@ -137,7 +174,7 @@ bool fold_vector_constants(const Module& m, Function& f) {
                 u64 v = w == 8 ? std::bit_cast<u64>(c) : std::bit_cast<u32>(f32_value(c));
                 for (u32 k = 0; k < size; ++k) out[k] = i->imm && k >= w ? u8{0} : u8(v >> (8 * (k % w)));
                 ok = true;
-            } else if (target_has_vec128_int && i->op == Op::VOp && !i->ops.empty()) {
+            } else if (target_has_vec128_int && i->op == Op::VOp && !is_a64_neon(i->imm) && !i->ops.empty()) {
                 in.clear();
                 ok = true;
                 for (Inst* o : i->ops) {
@@ -157,6 +194,7 @@ bool fold_vector_constants(const Module& m, Function& f) {
             bytes.insert(bytes.end(), out, out + size);
             found.push_back(i);
         }
+    }
     bool shifts = target_has_vec128_int && shift_count_immediates(f, [&](const Inst* c, u64& count) {
         if (usize(c->id) >= n || known[c->id] < 0) return false;
         std::memcpy(&count, bytes.data() + known[c->id], 8);
@@ -164,6 +202,7 @@ bool fold_vector_constants(const Module& m, Function& f) {
     });
     if (found.empty()) return shifts;
     bool to_int = false;
+    if (target_has_x86_vector_ops)
     for (Block* b : f.blocks)
         for (Inst* i : b->insts) {
             if (i->op != Op::VToInt || i->ops.size() != 1 || usize(i->ops[0]->id) >= n

@@ -400,16 +400,9 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
     Type* dcls = nullptr;
     if (is_ident(S_decltype) && peek(1).kind == Tok::LParen) {
         usize j = closer(pos_ + 1);
-        if (toks_[j].kind == Tok::Eof || toks_[j + 1].kind != Tok::ColonColon || toks_[j + 2].kind != Tok::Ident
-            || toks_[j + 3].kind == Tok::ColonColon)
+        if (toks_[j].kind == Tok::Eof || toks_[j + 1].kind != Tok::ColonColon || toks_[j + 2].kind != Tok::Ident)
             return nullptr;
-        Type* t;
-        {
-            Override semi(toks_[j + 1].kind, Tok::Semi);
-            t = decl_spec().ty;
-        }
-        if (pos_ != j + 1 || !t || !t->is_class()) return rewound(start);
-        dcls = t;
+        dcls = void_type;
         pos_ = j;
     }
     if (Expr* b = dcls ? nullptr : builtin_member_pointer()) return b;
@@ -449,6 +442,11 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
     if (!dcls && !ce && peek().sym != S_std) return nullptr;
     Type* cls = dcls;
     if (dcls) {
+        pos_ = start;
+        cls = type_name_before(k);
+        if (pos_ != k || !cls || !cls->is_class()) return rewound(start);
+        complete_lazy(cls);
+        pos_ = k - 1;
     } else if (k == pos_ + 1) {
         if (!ce || ce->kind != EntryKind::Type || !static_cast<Type*>(ce->p)->is_class()) return nullptr;
         cls = static_cast<Type*>(ce->p);

@@ -3176,7 +3176,7 @@ Type* Parser::array_suffix_slow(Type* base) {
             dims.push_back(n);
             if (sfinae_ && n <= 0 && !in_pattern_ && !is_value_param(n) && cxx())
                 sfinae_fail_ = true;
-            else if (n < 0 && n > value_param_base && !in_pattern_)
+            else if (n < 0 && n > value_param_base && !in_pattern_ && !in_template_code())
                 fatal(d->loc, "size of array is negative");
             vdims.push_back(nullptr);
         } else {

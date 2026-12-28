@@ -411,6 +411,7 @@ static bool known_system_header(StringView name) {
         "glob.h", "pwd.h", "grp.h", "utime.h", "netdb.h", "syslog.h", "regex.h", "iconv.h", "langinfo.h", "nl_types.h",
         "search.h", "wordexp.h", "cpuid.h", "elf.h", "link.h", "immintrin.h", "x86intrin.h", "x86gprintrin.h", "mmintrin.h",
         "emmintrin.h", "xmmintrin.h", "smmintrin.h", "tmmintrin.h", "nmmintrin.h", "pmmintrin.h", "wmmintrin.h",
+        "arm_neon.h",
         "stdc-predef.h", "features.h", "execinfo.h", "ucontext.h", "sys/ucontext.h", "err.h", "ftw.h", "paths.h", "sysexits.h",
         "ifaddrs.h", "mntent.h", "utmp.h", "values.h", "sys/types.h", "sys/time.h", "sys/stat.h", "sys/wait.h",
         "sys/mman.h", "sys/socket.h", "sys/epoll.h", "sys/eventfd.h", "sys/ioctl.h", "sys/resource.h",
@@ -442,10 +443,10 @@ static bool linux_header(StringView n) {
 static bool apple_header(StringView n) {
     static const StringView names =
         " TargetConditionals.h Availability.h AvailabilityMacros.h AvailabilityVersions.h mach-o/dyld.h xlocale.h"
-        " mach/thread_act.h mach/thread_policy.h mach/mach_time.h mach/mach.h mach/mach_init.h mach/task.h mach/vm_map.h mach/vm_statistics.h"
+        " mach/thread_act.h mach/thread_policy.h mach/mach_time.h mach/mach.h mach/mach_init.h mach/mach_host.h mach/task.h mach/vm_map.h mach/vm_statistics.h"
         " mach/semaphore.h mach/mach_error.h malloc/malloc.h os/lock.h machine/endian.h sys/event.h sys/sysctl.h"
-        " libkern/OSByteOrder.h libkern/OSCacheControl.h crt_externs.h libproc.h CommonCrypto/CommonRandom.h"
-        " CommonCrypto/CommonCryptoError.h ";
+        " sys/attr.h libkern/OSByteOrder.h libkern/OSCacheControl.h crt_externs.h libproc.h CommonCrypto/CommonRandom.h"
+        " CommonCrypto/CommonDigest.h CommonCrypto/CommonCryptoError.h ";
     return listed_word(names, n);
 }
 #endif
@@ -1138,6 +1139,8 @@ const HeaderInt* find_header_int(StringView name) {
         {"DT_CHR", 2}, {"DT_DIR", 4}, {"DT_BLK", 6}, {"DT_REG", 8}, {"DT_LNK", 10}, {"DT_SOCK", 12}, {"POLLIN", 1},
         {"POLLPRI", 2}, {"POLLOUT", 4}, {"POLLERR", 8}, {"POLLHUP", 16},
         {"IFNAMSIZ", 16}, {"IF_NAMESIZE", 16},
+        {"IFF_UP", 0x1}, {"IFF_BROADCAST", 0x2}, {"IFF_DEBUG", 0x4}, {"IFF_LOOPBACK", 0x8}, {"IFF_POINTOPOINT", 0x10},
+        {"IFF_RUNNING", 0x40}, {"IFF_NOARP", 0x80}, {"IFF_PROMISC", 0x100}, {"IFF_ALLMULTI", 0x200}, {"IFF_MULTICAST", 0x8000},
         {"AF_UNSPEC", 0}, {"AF_UNIX", 1}, {"AF_LOCAL", 1}, {"AF_INET", 2}, {"AF_INET6", 10}, {"AF_NETLINK", 16},
         {"AF_PACKET", 17}, {"PF_UNSPEC", 0}, {"PF_UNIX", 1}, {"PF_LOCAL", 1}, {"PF_INET", 2}, {"PF_INET6", 10},
         {"PF_NETLINK", 16}, {"PF_PACKET", 17}, {"SOL_IP", 0}, {"SOL_TCP", 6}, {"SOL_UDP", 17}, {"SOL_IPV6", 41},
@@ -1258,7 +1261,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"SA_RESETHAND", 0x80000000u, 'u'}, {"INADDR_ANY", 0, 'u'}, {"INADDR_LOOPBACK", 0x7f000001, 'u'},
         {"INADDR_BROADCAST", 0xffffffffu, 'u'}, {"INADDR_NONE", 0xffffffffu, 'u'}, {"POLLNVAL", 32},
         {"POSIX_SPAWN_RESETIDS", 1}, {"POSIX_SPAWN_SETPGROUP", 2}, {"POSIX_SPAWN_SETSIGDEF", 4},
-        {"POSIX_SPAWN_SETSIGMASK", 8}, {"POSIX_SPAWN_SETSID", 128}, {"RUSAGE_SELF", 0}, {"_SC_ARG_MAX", 0},
+        {"POSIX_SPAWN_SETSIGMASK", 8}, {"POSIX_SPAWN_SETSID", 128}, {"POSIX_SPAWN_CLOEXEC_DEFAULT", 0x4000}, {"RUSAGE_SELF", 0}, {"_SC_ARG_MAX", 0},
         {"_SC_CLK_TCK", 2}, {"_SC_OPEN_MAX", 4}, {"_SC_PAGESIZE", 30}, {"_SC_PAGE_SIZE", 30},
         {"_SC_NPROCESSORS_CONF", 83}, {"_SC_NPROCESSORS_ONLN", 84}, {"_SC_PHYS_PAGES", 85}, {"_SC_AVPHYS_PAGES", 86},
         {"_SC_MINSIGSTKSZ", 249}, {"_SC_SIGSTKSZ", 250},
@@ -1692,6 +1695,16 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
         text("QOS_CLASS_USER_INTERACTIVE 0x21\nQOS_CLASS_USER_INITIATED 0x19\nQOS_CLASS_DEFAULT 0x15\n"
              "QOS_CLASS_UTILITY 0x11\nQOS_CLASS_BACKGROUND 0x09\n");
     if (included("os/lock.h")) text("OS_UNFAIR_LOCK_INIT ((os_unfair_lock){0})\n");
+    if (included("CommonCrypto/CommonDigest.h")) text("CC_SHA256_DIGEST_LENGTH 32\n");
+    if (included("sys/attr.h"))
+        text("ATTR_BIT_MAP_COUNT 5\nATTR_CMN_NAME 0x1u\nATTR_CMN_OBJTYPE 0x8u\nATTR_CMN_MODTIME 0x400u\n"
+             "ATTR_CMN_RETURNED_ATTRS 0x80000000u\nATTR_FILE_DATALENGTH 0x200u\nFSOPT_PACK_INVAL_ATTRS 0x8u\n"
+             "VNON 0\nVREG 1\nVDIR 2\nVLNK 5\n");
+    if (included("mach/mach_host.h") || included("mach/vm_statistics.h"))
+        text("KERN_SUCCESS 0\nHOST_CPU_LOAD_INFO 3\nHOST_CPU_LOAD_INFO_COUNT 4\nHOST_VM_INFO64 4\n"
+             "HOST_VM_INFO64_COUNT 38\nCPU_STATE_USER 0\nCPU_STATE_SYSTEM 1\nCPU_STATE_IDLE 2\nCPU_STATE_NICE 3\n");
+    if (included("libproc.h")) text("RUSAGE_INFO_V4 4\n");
+    if (included("net/if.h") || included("ifaddrs.h")) text("AF_LINK 18\n");
     if (included("sys/event.h"))
         text("EVFILT_READ (-1)\nEVFILT_WRITE (-2)\nEVFILT_VNODE (-4)\nEVFILT_PROC (-5)\nEVFILT_SIGNAL (-6)\n"
              "EVFILT_TIMER (-7)\nEVFILT_USER (-10)\nEV_ADD 0x1\nEV_DELETE 0x2\nEV_ENABLE 0x4\nEV_DISABLE 0x8\n"

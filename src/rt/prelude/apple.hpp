@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section-cr mach/thread_act.h mach/thread_policy.h mach-o/dyld.h mach/mach_time.h sys/sysctl.h crt_externs.h mach/mach.h mach/mach_init.h mach/task.h mach/vm_map.h mach/semaphore.h mach/mach_error.h malloc/malloc.h os/lock.h sys/event.h libkern/OSCacheControl.h libproc.h CommonCrypto/CommonRandom.h CommonCrypto/CommonCryptoError.h mm_malloc.h
+//@section-cr mach/thread_act.h mach/thread_policy.h mach-o/dyld.h mach/mach_time.h sys/sysctl.h crt_externs.h mach/mach.h mach/mach_init.h mach/mach_host.h mach/task.h mach/vm_map.h mach/vm_statistics.h mach/semaphore.h mach/mach_error.h malloc/malloc.h os/lock.h sys/event.h sys/attr.h libkern/OSCacheControl.h libproc.h CommonCrypto/CommonRandom.h CommonCrypto/CommonDigest.h CommonCrypto/CommonCryptoError.h mm_malloc.h
 #if defined(__APPLE__)
 typedef int kern_return_t;
 typedef struct mach_timebase_info { unsigned numer, denom; } mach_timebase_info_data_t;
@@ -130,6 +130,7 @@ malloc_zone_t* malloc_default_zone(void) {
   return &zone;
 }
 malloc_zone_t* malloc_create_zone(unsigned long start, unsigned flags) { return malloc_default_zone(); }
+unsigned long malloc_zone_pressure_relief(malloc_zone_t* zone, unsigned long goal) { (void)zone; (void)goal; return 0; }
 void* _mm_malloc(unsigned long n, unsigned long align) { return memalign(align, n); }
 void _mm_free(void* p) { free(p); }
 typedef struct os_unfair_lock_s { unsigned _os_unfair_lock_opaque; } os_unfair_lock, *os_unfair_lock_t;
@@ -147,4 +148,56 @@ int __ftl_mac_kevent(int kq, const void* in, int n, void* out, int room, const v
 int kevent(int kq, const struct kevent* in, int n, struct kevent* out, int room, const struct timespec* wait) {
   return __ftl_mac_kevent(kq, in, n, out, room, wait);
 }
+typedef unsigned int CC_LONG;
+unsigned char* CC_SHA256(const void* data, CC_LONG len, unsigned char* md) {
+  (void)data; (void)len; if (md) for (int i = 0; i < 32; ++i) md[i] = 0; return md;
+}
+typedef unsigned int attrgroup_t;
+typedef struct attribute_set {
+  attrgroup_t commonattr; attrgroup_t volattr; attrgroup_t dirattr; attrgroup_t fileattr; attrgroup_t forkattr;
+} attribute_set_t;
+typedef struct attrreference { int attr_dataoffset; unsigned int attr_length; } attrreference_t;
+struct attrlist {
+  unsigned short bitmapcount; unsigned short reserved;
+  attrgroup_t commonattr; attrgroup_t volattr; attrgroup_t dirattr; attrgroup_t fileattr; attrgroup_t forkattr;
+};
+typedef unsigned int fsobj_type_t;
+int getattrlistbulk(int dirfd, void* attrList, void* attrBuf, unsigned long attrBufSize, unsigned long options) {
+  (void)dirfd; (void)attrList; (void)attrBuf; (void)attrBufSize; (void)options; return -1;
+}
+typedef unsigned int mach_port_t;
+typedef mach_port_t host_t;
+typedef unsigned int mach_msg_type_number_t;
+typedef int host_flavor_t;
+typedef int* host_info64_t;
+typedef int kern_return_t;
+typedef struct host_cpu_load_info { unsigned int cpu_ticks[4]; } host_cpu_load_info_data_t;
+typedef struct vm_statistics64 {
+  unsigned int free_count, active_count, inactive_count, wire_count;
+  unsigned long long zero_fill_count, reactivations, pageins, pageouts, faults, cow_faults, lookups, hits;
+  unsigned long long purges; unsigned int purgeable_count, speculative_count;
+  unsigned long long decompressions, compressions, swapins, swapouts;
+  unsigned int compressor_page_count, throttled_count, external_page_count, internal_page_count;
+  unsigned long long total_uncompressed_pages_in_compressor;
+} vm_statistics64_data_t;
+static unsigned long vm_kernel_page_size = 16384;
+host_t mach_host_self(void) { return 0; }
+kern_return_t host_statistics64(host_t h, host_flavor_t fl, host_info64_t info, mach_msg_type_number_t* cnt) {
+  (void)h; (void)fl; (void)info; (void)cnt; return -1;
+}
+struct xsw_usage { unsigned long long xsu_total, xsu_avail, xsu_used; unsigned int xsu_pagesize; int xsu_encrypted; };
+struct if_data {
+  unsigned char ifi_type, ifi_typelen, ifi_physical, ifi_addrlen, ifi_hdrlen, ifi_recvquota, ifi_xmitquota, ifi_unused1;
+  unsigned int ifi_mtu, ifi_metric, ifi_baudrate, ifi_ipackets, ifi_ierrors, ifi_opackets, ifi_oerrors, ifi_collisions;
+  unsigned int ifi_ibytes, ifi_obytes, ifi_imcasts, ifi_omcasts, ifi_iqdrops, ifi_noproto, ifi_recvtiming, ifi_xmittiming;
+};
+typedef void* rusage_info_t;
+struct rusage_info_v4 {
+  unsigned char ri_uuid[16];
+  unsigned long long ri_user_time, ri_system_time, ri_pkg_idle_wkups, ri_interrupt_wkups, ri_pageins;
+  unsigned long long ri_wired_size, ri_resident_size, ri_phys_footprint;
+};
+int proc_name(int pid, void* buffer, unsigned int buffersize) { (void)pid; (void)buffer; (void)buffersize; return 0; }
+int proc_listallpids(void* buffer, int buffersize) { (void)buffer; (void)buffersize; return 0; }
+int proc_pid_rusage(int pid, int flavor, rusage_info_t* buffer) { (void)pid; (void)flavor; (void)buffer; return -1; }
 #endif

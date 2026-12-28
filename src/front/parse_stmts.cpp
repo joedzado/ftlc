@@ -331,7 +331,8 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     bool known = target_is_x64 || t.empty();
     if constexpr (arch_info.arch == Arch::A64)
         if (Stmt* s = a64_system_asm(t, outs, ins, loc)) return s;
-    if constexpr (arch_info.arch == Arch::A64)
+    if constexpr (arch_info.arch == Arch::A64) {
+        if ((t == "rbit %0,%1" || t == "rbit %0, %1") && outs.size() == 1 && ins.size() == 1) known = true;
         for (auto [a64, x64] : {Pair<StringView, StringView>{"brk", "ud2"}, {".inst 0xd4200000", "ud2"}, {"nop", "nop"},
                                 {"yield", "pause"}, {"isb", "isb"}, {"isb sy", "isb"}, {"dmb ish", "mfence"},
                                 {"dmb sy", "mfence"}, {"dmb ishld", "mfence"}, {"dmb ishst", "mfence"},
@@ -340,6 +341,7 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
                 t = x64, known = true;
                 break;
             }
+    }
     if (!known) fatal(loc, "inline assembly for target {} is not supported by FTLC yet",
                       target_name());
     auto reg_of = [&](const Operand& op) -> String {
@@ -427,6 +429,12 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     auto unsupported = [&] { fatal(loc, "inline assembly template \"{}\" is not supported by FTLC yet",
                                    tmpl); };
     if (target_is_x64 && !labels.empty()) return asm_blob(tmpl, outs, ins, clobbers, labels, loc);
+    if constexpr (arch_info.arch == Arch::A64)
+        if ((t == "rbit %0,%1" || t == "rbit %0, %1") && outs.size() == 1 && ins.size() == 1) {
+            Expr* e = op(AsmOp::Rbit, {ins[0].e});
+            e->ival = asm_imm(AsmOp::Rbit, outs[0].e->ty->size);
+            return stmt_of(assign(outs[0].e, cast(e, outs[0].e->ty)));
+        }
     if ((t == "mov %%rsp,%0" || t == "movq %%rsp,%0")
         && outs.size() == 1 && ins.empty() && outs[0].e->is_lvalue()) {
         Var* v = new_temp(long_type, loc);

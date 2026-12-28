@@ -8,7 +8,7 @@ template <class R> using __ftl_std_fp_t = conditional_t<is_same_v<R, _Float32> |
 template <class T> constexpr bool __ftl_ext_fp = !is_same_v<__ftl_std_fp_t<T>, T>;
 typedef float float_t;
 typedef double double_t;
-//@section stdfloat cmath math.h
+//@section stdfloat
 using float16_t = _Float16;
 using bfloat16_t = __bf16;
 using float128_t = _Float128;
