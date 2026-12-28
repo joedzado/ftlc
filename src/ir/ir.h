@@ -202,7 +202,10 @@ struct alignas(64) Inst {
     bool lifetime = false;
     u8 tbaa = 0;
     bool boolean = false;
-    u8 align_log = 0;
+    union {
+        u8 align_log = 0;
+        u8 va_slots;
+    };
     i32 id = -1;
     Block* block = nullptr;
     union {
@@ -553,6 +556,7 @@ struct Function {
     bool never_entered = false;
     bool weak_inline : 1 = false;
     bool no_popcnt : 1 = false;
+    bool is_va : 1 = false;
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
     bool exc_always = false;

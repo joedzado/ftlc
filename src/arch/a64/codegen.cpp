@@ -258,8 +258,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
         if (i->op == Op::Call) {
             u32 n[3] = {};
-            for (Inst* o : i->ops)
-                if (i32 r = next_arg(in_v(o->ty), n); r >= 0) hint(o, in_v(o->ty) ? V + r : r);
+            bool mac_va = target_os_macos && i->callee && i->callee->undefined && i->callee->is_va && !i->ops.empty();
+            usize fixed = mac_va ? i->ops.size() - 1 : i->ops.size();
+            for (usize k = 0; k < fixed; ++k)
+                if (i32 r = next_arg(in_v(i->ops[k]->ty), n); r >= 0) hint(i->ops[k], in_v(i->ops[k]->ty) ? V + r : r);
         }
         if (i->op == Op::VOp && is_a64_neon(i->imm)) {
             bool tied = a64_neon_form(i->imm) == A64NeonForm::TableTied;
@@ -495,7 +497,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         const Inst* r = v[--k];
         while (k > 0 && v[k - 1]->dead) --k;
         if (!k || v[k - 1] != c || !(r->ops.empty() || (r->ops.size() == 1 && r->ops[0] == c))) return false;
-        if (target_os_macos && c->callee && c->callee->undefined && c->ty == Ty::I32) return false;
+        if (target_os_macos && c->callee && c->callee->undefined && (c->ty == Ty::I32 || c->callee->is_va)) return false;
         u32 n[3] = {};
         for (const Inst* o : c->ops) next_arg(in_v(o->ty), n);
         return n[2] == 0;
@@ -1936,8 +1938,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (i->dead) continue;
             if (i->op == Op::Call) {
                 u32 n[3] = {};
-                for (Inst* o : i->ops) next_arg(in_v(o->ty), n);
-                out_area = max<u64>(out_area, 8 * n[2]);
+                bool mac_va = target_os_macos && i->callee && i->callee->undefined && i->callee->is_va && !i->ops.empty();
+                usize fixed = mac_va ? i->ops.size() - 1 : i->ops.size();
+                for (usize k = 0; k < fixed; ++k) next_arg(in_v(i->ops[k]->ty), n);
+                out_area = max<u64>(out_area, 8 * (u64(n[2]) + (mac_va ? u64(i->va_slots) : 0)));
             }
         }
         record_ = !bare_ && (has_call_ || needs_record());
@@ -3266,7 +3270,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         save_before_call(i);
         Vec<PMove> moves;
         u32 n[3] = {};
-        for (Inst* o : i->ops) {
+        bool mac_va = target_os_macos && i->callee->undefined && i->callee->is_va && !i->ops.empty();
+        usize fixed = mac_va ? i->ops.size() - 1 : i->ops.size();
+        for (usize k = 0; k < fixed; ++k) {
+            Inst* o = i->ops[k];
             bool fp = in_v(o->ty);
             i32 r = next_arg(fp, n);
             if (r >= 0) {
@@ -3276,6 +3283,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
             i32 l = loc_of(o);
             if (l >= V) mem_access(3, 0, true, u32(l - V), SP, 8 * (-1 - r));
             else mem_access(3, 0, false, R(o, S0), SP, 8 * (-1 - r));
+        }
+        if (mac_va && i->va_slots > 0) {
+            u32 vp = R(i->ops.back(), S1);
+            for (u32 k = 0; k < i->va_slots; ++k) {
+                mem_access(3, 1, false, S0, vp, 8 * i64(k));
+                mem_access(3, 0, false, S0, SP, 8 * i64(n[2] + k));
+            }
         }
         parallel(moves);
         Inst* r = next_inst(i);

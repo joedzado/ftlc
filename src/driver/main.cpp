@@ -24,6 +24,9 @@
 #include "support/scan.h"
 #include "support/track.h"
 #include "ir/passes.h"
+#if defined(FTL_OS_MACOS)
+#include "os/macos/dylib.h"
+#endif
 #include "version.h"
 
 extern char** environ;
@@ -230,6 +233,7 @@ struct Options {
     const char* input = nullptr;
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
+    Vec<String> dylibs;
     Vec<String> exports;
     Vec<Pair<usize, String>> libs;
     String dep_file, dep_target;
@@ -870,6 +874,10 @@ bool is_object_path(StringView p) {
     return p.ends_with(".o") || p.ends_with(".a") || p.ends_with(".obj") || p.ends_with(".lo");
 }
 
+bool is_dylib_path(StringView p) {
+    return Ftl::target_os_macos && (p.ends_with(".dylib") || p.ends_with(".tbd"));
+}
+
 Options parse_args(int argc, char** argv) {
     Options o;
     IsaState isa;
@@ -1327,7 +1335,7 @@ Options parse_args(int argc, char** argv) {
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
-        if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
+        if (by_ext && (base.ends_with(".so") || base.contains(".so.") || (!Ftl::target_os_macos && base.ends_with(".dylib"))))
             Ftl::fatal("'%s': FTLC does not link shared libraries%s", o.inputs[k],
                        Ftl::target_has_glibc_bridge ? "; a program built with -fdlopen can open one with dlopen"
                        : Ftl::target_loads_libraries ? "; a program can open one with dlopen" : "");
@@ -1384,7 +1392,14 @@ Options parse_args(int argc, char** argv) {
             if (!o.preprocess) usage("-x c or -x c++ is required when the input is standard input ('-')", nullptr);
             o.input_langs[k] = Options::Lang::C;
         }
-    if (!o.inputs.empty()) o.input = o.inputs[0];
+    if (!o.inputs.empty()) {
+        o.input = o.inputs[0];
+        for (const char* in : o.inputs)
+            if (!is_dylib_path(in)) {
+                o.input = in;
+                break;
+            }
+    }
     if (o.fix != Ftl::FixMode::Off) Ftl::diag_fix_set_mode(o.fix, o.inputs);
     if constexpr (Ftl::target_is_x64) {
         o.isa = isa.bits();
@@ -1394,7 +1409,7 @@ Options parse_args(int argc, char** argv) {
         bool sources = false, compiled = false;
         for (usize k = 0; k < o.inputs.size(); ++k) {
             Options::Lang l = o.input_langs[k];
-            bool source = !is_object_path(o.inputs[k]);
+            bool source = !is_object_path(o.inputs[k]) && !is_dylib_path(o.inputs[k]);
             sources |= source;
             compiled |= source && l != Options::Lang::Asm
                         && (l != Options::Lang::ByExtension || !StringView(o.inputs[k]).ends_with(".s"));
@@ -3478,6 +3493,21 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     IR::Module mod = IR::lower(prog, lo);
+#if defined(FTL_OS_MACOS)
+    if (!opt.dylibs.empty() && !undefined_uses.empty()) {
+        Ftl::Macos::DylibExports dylib_exports;
+        for (const String& dp : opt.dylibs) {
+            String err;
+            if (!dylib_exports.load(dp, err)) Ftl::fatal("%s", err.c_str());
+        }
+        erase_if(undefined_uses, [&](const IR::UndefinedUse& u) {
+            auto it = dylib_exports.sym_to_lib.find(u.irf->name);
+            if (it == dylib_exports.sym_to_lib.end()) return false;
+            mod.host_imports[u.irf] = {it->second, u.irf->name};
+            return true;
+        });
+    }
+#endif
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
         if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
@@ -3762,7 +3792,7 @@ bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache:
     usize sources = 0;
     for (const char* in : opt.inputs) {
         if (in[0] == '-' && !in[1]) return false;
-        sources += !is_object_path(in);
+        sources += !is_object_path(in) && !is_dylib_path(in);
     }
     if (opt.compile_only && sources != 1) return false;
     if (!uncached_variable().empty()) return Ftl::BuildCache::count_outcome(cfg, 2), false;
@@ -4106,7 +4136,7 @@ int compile_main(Options& opt) {
         if (opt.output_set && opt.inputs.size() > 1) usage("cannot specify '-o' with '-E' and several files", nullptr);
         int status = 0;
         for (const char* in : opt.inputs) {
-            if (is_object_path(in)) usage("-E: not a source file:", in);
+            if (is_object_path(in) || is_dylib_path(in)) usage("-E: not a source file:", in);
             if (Options::Lang l = input_lang(opt, in); l >= Options::Lang::Asm) {
                 String t = read_source(in);
                 if (l == Options::Lang::AsmCpp) t = asm_preprocess(opt, in, t, opt.linemarkers);
@@ -4125,7 +4155,7 @@ int compile_main(Options& opt) {
             Ftl::diag_driver_message(false, "--facts is written by the link: an object leaves optimization to it");
         Vec<const char*> sources;
         for (const char* in : opt.inputs)
-            if (!is_object_path(in)) sources.push_back(in);
+            if (!is_object_path(in) && !is_dylib_path(in)) sources.push_back(in);
             else if (!Ftl::diag_no_warnings())
                 Ftl::diag_driver_message(false, String(in) + ": linker input file unused because linking not done");
         if (opt.output_set && sources.size() > 1 && !opt.syntax_only)
@@ -4149,26 +4179,80 @@ int compile_main(Options& opt) {
         }
         return status;
     }
+    auto add_dylib = [&](const String& p) {
+        if (!contains(opt.dylibs, p)) opt.dylibs.push_back(p);
+    };
+    usize non_dylib_inputs = 0;
+    for (const char* in : opt.inputs)
+        if (is_dylib_path(in)) add_dylib(in);
+        else ++non_dylib_inputs;
+    Vec<String> search_dirs = opt.lib_dirs;
+    usize explicit_dirs = search_dirs.size();
+    if constexpr (Ftl::target_os_macos) {
+        auto add_dir = [&](const String& d) {
+            if (!d.empty() && !contains(search_dirs, d)) search_dirs.push_back(d);
+        };
+        add_dir("/opt/homebrew/lib");
+        add_dir("/usr/local/lib");
+        if (const char* sdk = std::getenv("SDKROOT"); sdk && *sdk) add_dir(String(sdk) + "/usr/lib");
+        add_dir("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib");
+        add_dir("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib");
+    }
     Vec<Vec<Unit>> lib_units(opt.libs.size());
     Vec<String> lib_paths(opt.libs.size());
     bool libs_linked = false;
     for (usize l = 0; l < opt.libs.size() && !opt.assembly; ++l) {
         const String& name = opt.libs[l].second;
-        for (const String& dir : opt.lib_dirs)
-            if (String p = dir + "/" + (name.starts_with(':') ? name.substr(1) : "lib" + name + ".a"); file_exists(p)) {
-                if (!contains(lib_paths.begin(), lib_paths.begin() + l, p))
-                    read_objects(p.c_str(), lib_units[l], runtime_library(name));
-                lib_paths[l] = std::move(p);
-                break;
+        for (usize di = 0; di < search_dirs.size(); ++di) {
+            const String& dir = search_dirs[di];
+            if constexpr (Ftl::target_os_macos) {
+                if (name.starts_with(':')) {
+                    if (String p = dir + "/" + name.substr(1); file_exists(p)) {
+                        if (is_dylib_path(p)) add_dylib(p);
+                        else if (!contains(lib_paths.begin(), lib_paths.begin() + l, p))
+                            read_objects(p.c_str(), lib_units[l], runtime_library(name));
+                        lib_paths[l] = std::move(p);
+                        break;
+                    }
+                    continue;
+                }
+                if (String p = dir + "/lib" + name + ".dylib"; file_exists(p)) {
+                    add_dylib(p);
+                    lib_paths[l] = std::move(p);
+                    break;
+                }
+                if (String p = dir + "/lib" + name + ".tbd"; file_exists(p)) {
+                    add_dylib(p);
+                    lib_paths[l] = std::move(p);
+                    break;
+                }
+                if (di < explicit_dirs)
+                    if (String p = dir + "/lib" + name + ".a"; file_exists(p)) {
+                        if (!contains(lib_paths.begin(), lib_paths.begin() + l, p))
+                            read_objects(p.c_str(), lib_units[l], runtime_library(name));
+                        lib_paths[l] = std::move(p);
+                        break;
+                    }
+            } else {
+                if (String p = dir + "/" + (name.starts_with(':') ? name.substr(1) : "lib" + name + ".a"); file_exists(p)) {
+                    if (!contains(lib_paths.begin(), lib_paths.begin() + l, p))
+                        read_objects(p.c_str(), lib_units[l], runtime_library(name));
+                    lib_paths[l] = std::move(p);
+                    break;
+                }
             }
+        }
         if (lib_paths[l].empty() && !runtime_library(name))
             Ftl::fatal(
-                "-l%s: FTLC does not link prebuilt libraries (it builds a program and its dependencies from source): "
-                "add the library's sources to the command", name.c_str()
+                Ftl::target_os_macos
+                    ? "-l%s: library not found (searched -L dirs, /opt/homebrew/lib, /usr/local/lib, and macOS SDK)"
+                    : "-l%s: FTLC does not link prebuilt libraries (it builds a program and its dependencies from source): "
+                      "add the library's sources to the command",
+                name.c_str()
             );
         libs_linked |= !lib_units[l].empty();
     }
-    if (opt.inputs.size() == 1 && !is_object_path(opt.input) && !libs_linked
+    if (non_dylib_inputs == 1 && !is_object_path(opt.input) && !libs_linked
         && input_lang(opt, opt.input) < Options::Lang::Asm)
         return compile(opt, nullptr, nullptr);
     Vec<Unit> units;
@@ -4183,6 +4267,7 @@ int compile_main(Options& opt) {
                 std::ranges::move(lib_units[l], std::back_inserter(units));
         if (k == opt.inputs.size()) break;
         const char* in = opt.inputs[k];
+        if (is_dylib_path(in)) continue;
         if (!is_object_path(in)) units.push_back(unit_from_source(opt, in, &opt.include_dirs, k)), units.back().fresh = sources = true;
         else if (first_mention(in)) read_objects(in, units);
     }

@@ -776,6 +776,7 @@ class Lowerer {
                         {static_cast<u8>(i), u8(max<u32>(p->align, 8)), rp});
             }
         if (f->va) irf->params.push_back(Ty::I64);
+        irf->is_va = f->ty->variadic;
         irf->is_runtime = f->runtime;
         irf->c_runtime = f->c_runtime;
         irf->grows = f->runtime && f->name && (f->name == prog_.vec_grow[0] || f->name == prog_.vec_grow[1]);
@@ -3401,6 +3402,15 @@ class Lowerer {
                         fatal(e->loc, "'{}' is imported from the host, which cannot receive variadic arguments: pass only "
                               "its fixed parameters", n);
                     }
+                if (e->fn->ty->variadic && !e->fn->body && !args.empty()) {
+                    const Expr* tail = args.back();
+                    if (tail->kind == ExprKind::Comma) tail = tail->b;
+                    while (tail && (tail->kind == ExprKind::Cast || tail->kind == ExprKind::AddrOf))
+                        tail = tail->a;
+                    if (tail && tail->kind == ExprKind::Var && tail->var && tail->var->ty
+                        && tail->var->ty->kind == TypeKind::Array && tail->var->ty->count > 0)
+                        c->va_slots = u8(std::min<i64>(tail->var->ty->count, 255));
+                }
                 if (ub_ && san(SanNonnull) && !prog_.fn_nonnull.empty()) [[unlikely]]
                     ub_nonnull_args(e, c);
                 c->callee = callee;
