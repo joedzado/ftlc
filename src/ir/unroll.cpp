@@ -1916,6 +1916,7 @@ bool fill_loops_as_memset(Function& f, Function* memset_fn, Function* memmove_fn
                 for (const Inst* i : x->insts)
                     for (const Inst* o : i->ops) used_after |= o->block == b;
         if (used_after) continue;
+        if (base->op == Op::Alloca && base->imm <= 64) continue;
         f.byte_loop = true;
         if (!memset_fn || (src && !memmove_fn)) continue;
         IRBuilder pb = IRBuilder(f).before_terminator(c.pre);

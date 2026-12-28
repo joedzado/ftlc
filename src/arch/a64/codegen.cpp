@@ -3662,6 +3662,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Unreachable: a_.ins(brk0()); return;
             case Op::VToInt: {
                 if (!live(i)) return;
+                if (!is_a64_neon(i->imm)) return vec_to_int(i);
                 u32 d = D(i, S0);
                 a_.ins(neon_insn(i->imm) | F(i->ops[0], FS0) << 5 | d);
                 return done(i, d);
