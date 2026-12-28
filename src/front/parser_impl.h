@@ -268,6 +268,24 @@ struct TemplateDef : TemplateDecl {
         Type* why_a;
     };
     LazyStringMap<SatMemo> sat_memo;
+    struct FastFuncSig {
+        usize body_pos = 0;
+        Type* ret_pat = nullptr;
+        ThinVec<Type*> param_pats;
+        ThinVec<u32> param_names;
+        ThinVec<u8> param_cv;
+        ThinVec<u8> param_const;
+        SrcLoc loc{};
+        u32 name = 0;
+        u8 ret_cv = 0;
+        u8 constexpr_kind = 0;
+        u8 mref = 0;
+        bool is_static = false, is_inline = false, fn_const = false, fn_vol = false;
+        bool is_noexcept = false, strict_noexcept = false, noexcept_false = false;
+        bool is_member = false, ret_rref = false;
+    };
+    FastFuncSig* fast_sig = nullptr;
+    i8 fast_sig_state = 0;
     LazyStringMap<Func*> func_inst;
     struct ConvertsMemo {
         Type* arg;
@@ -304,6 +322,19 @@ i64 first_named(NameSlots& ix, const L& list, u32 sym, Name name) {
 
 struct MethodIndex {
     UnorderedMap<u32, Vec<Func*>> by_name;
+    UnorderedMap<u32, Vec<Func*>> by_name_plain;
+    struct Arg0Index {
+        usize n = 0;
+        UnorderedMap<StructDef*, Vec<Func*>> exact;
+        Vec<Func*> other;
+    };
+    UnorderedMap<u32, Arg0Index> by_arg0;
+    struct TmplArg0Index {
+        usize n = 0;
+        UnorderedMap<StructDef*, Vec<TemplateDef*>> exact;
+        Vec<TemplateDef*> other;
+    };
+    UnorderedMap<u32, TmplArg0Index> tmpl_by_arg0;
     usize n = 0;
     Func* last = nullptr;
     bool covers(const ThinVec<Func*>& ms) const { return n == ms.size() && (!n || ms[n - 1] == last); }
@@ -315,10 +346,11 @@ struct MethodIndex {
     usize bits_n = 0, bits_nt = 0;
     Func* bits_last = nullptr;
     TemplateDef* bits_last_t = nullptr;
+    NameSlots statics, enumerators;
+    bool has_inst = false;
     bool closed = false, own_conversions = false;
     bool ctor_defaults_changed = false;
     bool all_known = false, all_conversions = false;
-    NameSlots statics, enumerators;
 };
 
 inline bool has_method_named(const StructDef* sd, u32 sym) {
@@ -545,7 +577,13 @@ struct SoftState {
 };
 static_assert(std::is_trivially_copyable_v<ParseState> && std::is_trivially_copyable_v<SoftState>);
 
+struct TBody;
+struct TBodyParser;
+struct TypeOnlyEval;
+
 class Parser : TokenCursor, ParseState, SoftState {
+    friend struct TBodyParser;
+    friend struct TypeOnlyEval;
     friend struct ConstEval;
     friend struct Loader;
     friend struct ViewMaker;
@@ -867,7 +905,7 @@ class Parser : TokenCursor, ParseState, SoftState {
                       bool obj_first, bool copy_init);
     bool pick_memo_key(const Vec<Func*>& cands, const Vec<Expr*>& args, const char* what, bool obj_first,
                        bool copy_init, String& key);
-    bool narrow_by_class(const Vec<Func*>& cands, const Vec<Expr*>& args, Vec<Func*>& out);
+    bool narrow_by_class(const Vec<Func*>& cands, const Vec<Expr*>& args, Vec<Func*>& out, u32 name = 0);
     struct PickMemo { Func* best; u64 revision; bool scalar; };
     UnorderedMap<String, PickMemo> pick_memo_;
     u64 overload_revision_ = 0, defaults_changed_ = 0;
@@ -918,7 +956,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     u32 adl_sym_ = 0;
     Expr* adl_ref_ = nullptr;
     Expr* block_ref_ = nullptr;
-    void collect_methods(Type* cls, u32 name, Vec<Func*>& out);
+    void collect_methods(Type* cls, u32 name, Vec<Func*>& out, bool skip_inst = false);
     [[gnu::noinline]] bool declares_deleted(Type* cls, u32 name);
     Expr* user_operator(StringView op, Vec<Expr*> operands, SrcLoc loc, bool exact = false);
     Expr* user_operator_noted(StringView op, Vec<Expr*> operands, SrcLoc loc, bool exact);
@@ -1109,6 +1147,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool program_allocator(Type* a);
     const TemplateDef* instance_template(Type* t) const;
     TemplateDef* named_template(StringView name);
+    bool can_fast_subst(const Type* t, const TemplateDef* td) const;
+    Type* subst_sig_type(Type* t, const TemplateDef* td, const Vec<TArg>& args);
     Func* instantiate_func(TemplateDef* td, const Vec<TArg>& args);
     void skip_template_arg(const TemplateDef* td);
     bool direct_init_parens(usize k);
@@ -1253,6 +1293,9 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool same_spelling(const Vec<const Token*>& x, const Vec<const Token*>& y, const TemplateDef* ta,
                        const TemplateDef* tb) const;
     void parse_lazy(Func* f);
+    UnorderedMap<u64, TBody*> tbody_cache_;
+    bool in_uneval_deduce_ = false;
+    bool try_deduce_return_type_only(Func* f);
     void parse_lazy_body(Func* f);
     void deduce_ret_now(Func* f);
     bool scan_for_virtual();
@@ -1291,6 +1334,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
     MethodIndex* index_methods(StructDef* sd);
     const Vec<Func*>& methods_named(StructDef* sd, u32 name);
+    const Vec<Func*>& methods_named_plain(StructDef* sd, u32 name);
     void drop_base_copy_assigns(Type* cls, Vec<Func*>& cands) const;
     const Vec<TemplateDef*>& member_templates_named(StructDef* sd, u32 name);
     Vec<TemplateDef*> no_templates_;
