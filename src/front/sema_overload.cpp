@@ -133,7 +133,9 @@ void Parser::use(Func* f) {
     if (hard_off_gate_) return;
     if (w_unused_fn_ && !f->runtime) note_user_of(f);
     f->referenced = true;
-    if (f->probe_from && !sfinae_)
+    bool eval_use = !unevaluated() && !in_uneval_deduce_;
+    if (eval_use) f->odr_used = true;
+    if (f->probe_from && !sfinae_ && eval_use)
         if (auto it = probe_callees_.find(f); it != probe_callees_.end()) {
             Vec<Func*> callees = std::move(it->second);
             probe_callees_.erase(it);
@@ -143,16 +145,26 @@ void Parser::use(Func* f) {
                 if (g->queued && !g->body) g->queued_by = f;
             }
         }
+    if (in_uneval_deduce_ && !unevaluated() && fn_ && !fn_->odr_used && f->probe_from && f != fn_) {
+        fn_->probe_from = true;
+        probe_callees_[fn_].push_back(f);
+    }
     if (f->queued && !f->body && !f->body_use && body_soft_ == soft_depth && !decltype_depth_) f->body_use = true;
     Type* c = f->cls ? f->cls : f->friend_of();
-    if (unevaluated() && !f->body && !f->queued
+    bool defer_uneval = unevaluated() || (in_uneval_deduce_ && fn_ && !fn_->odr_used);
+    if (defer_uneval && !f->body && !f->queued
         && (f->tmpl_inst
             || (c && !f->is_virtual && (c->sd->tmpl || in_class_instance(c) || (f->lazy && c->sd->is_closure))
                 && (conversion_fn(f) || (f->method != S_dtor && (!(f->is_ctor || f->method == S_assign)
                                                                  || !(f->defaulted || f->default_assign || f->implicit))
                                          && f->ty->base != auto_ret_ && f->ty->base != auto_ref_ret_
-                                         && f->ty->base != decltype_auto_ret_)))))
+                                         && f->ty->base != decltype_auto_ret_))))) {
+        if (in_uneval_deduce_ && !unevaluated() && fn_) {
+            fn_->probe_from = true;
+            probe_callees_[fn_].push_back(f);
+        }
         return;
+    }
     if (!f->body && !f->queued && !f->on_placeholders && (f->lazy || (f->cls && (f->cls->sd->tmpl || in_class_instance(f->cls))))) {
         f->queued = true;
         f->queued_by = fn_;
@@ -2406,9 +2418,9 @@ Func* Parser::pick_overload(const Vec<Func*>& cands, Vec<Expr*>& args, SrcLoc lo
     }
     String mkey;
     Vec<Func*> narrowed;
-    bool narrow = cands.size() >= 16 && narrow_by_class(cands, args, narrowed);
+    bool narrow = cands.size() >= 16 && narrow_by_class(cands, args, narrowed, name);
     const Vec<Func*>& near = narrow ? narrowed : cands;
-    if (near.size() < 16 || in_deleted_check_ || block_fn_decl_ || !block_defaults_.empty()
+    if (cands.size() < 16 || in_deleted_check_ || block_fn_decl_ || !block_defaults_.empty()
         || !pick_memo_key(near, args, what, obj_first, copy_init, mkey))
         return pick_ranked(cands, narrow ? &narrowed : nullptr, args, loc, what, name, obj_first, copy_init);
     auto it = pick_memo_.find(mkey);
@@ -2427,17 +2439,18 @@ Func* Parser::pick_overload(const Vec<Func*>& cands, Vec<Expr*>& args, SrcLoc lo
     u32 access_before = access_asked_;
     int diags_before = diag_errors() + diag_warnings();
     u64 revision = overload_revision_;
-    bool scalar = seen && !obj_first && !copy_init
-        && std::ranges::all_of(args, [](Expr* a) { return a->ty->is_arith() && !a->ty->mem_of; })
+    bool scalar = !obj_first && !copy_init && !ctor_defaults_changed_
         && std::ranges::all_of(near, [](Func* f) {
-               return !f->cls && !f->runtime && !f->hidden && !f->inst_of && !f->tmpl_inst && !f->req_pos
+               return !f->req_pos
                    && std::ranges::all_of(f->ty->params, [](Type* p) {
-                          return !p->mem_of && (p->is_arith() || p->kind == TypeKind::Ptr);
+                          Type* u = unref(p);
+                          return !p->mem_of && (u->is_arith() || u->kind == TypeKind::Ptr
+                                                || (u->is_struct() && u->sd && !u->sd->lazy && u->sd->complete));
                       });
            });
     Func* best = pick_ranked(cands, narrow ? &narrowed : nullptr, args, loc, what, name, obj_first, copy_init);
-    if (best && access_asked_ == access_before && diag_errors() + diag_warnings() == diags_before && revision == overload_revision_)
-        pick_memo_[std::move(mkey)] = {best, revision, scalar};
+    if (best && access_asked_ == access_before && diag_errors() + diag_warnings() == diags_before && (scalar || revision == overload_revision_))
+        pick_memo_[std::move(mkey)] = {best, scalar ? defaults_changed_ : revision, scalar};
     return best;
 }
 
@@ -2467,7 +2480,7 @@ bool Parser::pick_memo_key(const Vec<Func*>& cands, const Vec<Expr*>& args, cons
     return true;
 }
 
-bool Parser::narrow_by_class(const Vec<Func*>& cands, const Vec<Expr*>& args, Vec<Func*>& out) {
+bool Parser::narrow_by_class(const Vec<Func*>& cands, const Vec<Expr*>& args, Vec<Func*>& out, u32 name) {
     if (!cxx()) return false;
     static Type any_tag;
     Type* any = &any_tag;
@@ -2502,6 +2515,32 @@ bool Parser::narrow_by_class(const Vec<Func*>& cands, const Vec<Expr*>& args, Ve
         return c->sd == a->sd || (!a->sd->bases.empty() && is_base_of(c, a, nullptr))
             || (!i && f->is_static && f->cls && (a->sd == f->cls->sd || is_base_of(f->cls, a, nullptr)));
     };
+    if (name && cands.size() >= 32 && given[0] && given[0]->is_struct() && given[0]->sd->bases.empty()
+        && !ctor_defaults_changed_ && cands[0]->cls && cands[0]->cls->is_struct() && cands[0]->cls->sd->complete
+        && cands[0]->cls->sd->bases.empty() && given[0]->sd != cands[0]->cls->sd) {
+        StructDef* sd = cands[0]->cls->sd;
+        const Vec<Func*>& named = methods_named_plain(sd, name);
+        if (named.size() >= 32 && cands.size() >= named.size() && cands[0] == named[0]
+            && cands[named.size() - 1] == named.back()) {
+            MethodIndex* ix = method_index(sd);
+            auto& ai = ix->by_arg0[name];
+            for (; ai.n < named.size(); ++ai.n) {
+                Func* f = named[ai.n];
+                Type*& c = f->arg_class[0];
+                if (!c) c = closed_param(f, 0);
+                if (c != any && c->is_struct()) ai.exact[c->sd].push_back(f);
+                else ai.other.push_back(f);
+            }
+            if (auto it = ai.exact.find(given[0]->sd); it != ai.exact.end())
+                for (Func* f : it->second)
+                    if (takes(f, 1)) out.push_back(f);
+            for (Func* f : ai.other)
+                if (takes(f, 0) && takes(f, 1)) out.push_back(f);
+            for (usize k = named.size(); k < cands.size(); ++k)
+                if (takes(cands[k], 0) && takes(cands[k], 1)) out.push_back(cands[k]);
+            return true;
+        }
+    }
     for (Func* f : cands)
         if (takes(f, 0) && takes(f, 1)) out.push_back(f);
     return true;
@@ -3473,12 +3512,28 @@ MethodIndex* Parser::index_methods(StructDef* sd) {
             }
     if (ix->n > ms.size() || (ix->n && ms[ix->n - 1] != ix->last)) {
         ix->by_name.clear();
+        ix->by_arg0.clear();
+        if (ix->has_inst) {
+            ix->by_name_plain.clear();
+            ix->has_inst = false;
+        }
         ix->conversions = ix->deleted_conversions;
         ix->n = 0;
     }
     for (; ix->n < ms.size(); ++ix->n) {
         Func* m = ms[ix->n];
         ix->by_name[m->method].push_back(m);
+        bool is_inst = m->inst_of && m->inst_of->name == m->method;
+        if (is_inst && !ix->has_inst) {
+            ix->has_inst = true;
+            for (const auto& [k, v] : ix->by_name) {
+                auto& dst = ix->by_name_plain[k];
+                for (Func* f : v)
+                    if (!f->inst_of || f->inst_of->name != f->method) dst.push_back(f);
+            }
+        } else if (ix->has_inst && !is_inst) {
+            ix->by_name_plain[m->method].push_back(m);
+        }
         if (conversion_fn(m)) ix->conversions.push_back(m);
     }
     ix->last = ix->n ? ms[ix->n - 1] : nullptr;
@@ -3492,6 +3547,17 @@ const Vec<Func*>& Parser::methods_named(StructDef* sd, u32 name) {
     return it == ix->by_name.end() ? no_methods_ : it->second;
 }
 
+const Vec<Func*>& Parser::methods_named_plain(StructDef* sd, u32 name) {
+    lazy_named(sd, name);
+    MethodIndex* ix = method_index(sd);
+    if (!ix->has_inst) {
+        auto it = ix->by_name.find(name);
+        return it == ix->by_name.end() ? no_methods_ : it->second;
+    }
+    auto it = ix->by_name_plain.find(name);
+    return it == ix->by_name_plain.end() ? no_methods_ : it->second;
+}
+
 const Vec<TemplateDef*>& Parser::member_templates_named(StructDef* sd, u32 name) {
     lazy_named(sd, name);
     if (sd->member_templates.empty()) return no_templates_;
@@ -3500,6 +3566,7 @@ const Vec<TemplateDef*>& Parser::member_templates_named(StructDef* sd, u32 name)
     const auto& ts = sd->member_templates;
     if (ix->nt > ts.size() || (ix->nt && ts[ix->nt - 1] != ix->last_t)) {
         ix->tmpl_by_name.clear();
+        ix->tmpl_by_arg0.clear();
         ix->nt = 0;
     }
     for (; ix->nt < ts.size(); ++ix->nt) ix->tmpl_by_name[ts[ix->nt]->name].push_back(ts[ix->nt]);
@@ -3514,10 +3581,10 @@ bool Parser::declares_deleted(Type* cls, u32 name) {
         && any_of(it->second, [&](const Func* d) { return d->cls && d->cls->sd == cls->sd; });
 }
 
-void Parser::collect_methods(Type* cls, u32 name, Vec<Func*>& out) {
+void Parser::collect_methods(Type* cls, u32 name, Vec<Func*>& out, bool skip_inst) {
     if (!cls->is_class()) return;
     complete_lazy(cls);
-    const Vec<Func*>& named = methods_named(cls->sd, name);
+    const Vec<Func*>& named = skip_inst ? methods_named_plain(cls->sd, name) : methods_named(cls->sd, name);
     if (out.capacity() < out.size() + named.size()) out.reserve(out.size() + named.size() + 4);
     if (named.size() > 4) out.insert(out.end(), named.begin(), named.end());
     else for (Func* m : named) out.push_back(m);
@@ -3580,16 +3647,16 @@ void Parser::collect_methods(Type* cls, u32 name, Vec<Func*>& out) {
         && std::ranges::count(cls->sd->using_members, name)
             == count_if(cls->sd->using_from, [&](const PlainPair<u32, Type*>& u) { return u.first == name; })) {
         for (const auto& [n, b] : cls->sd->using_from)
-            if (n == name) collect_methods(b, name, out);
+            if (n == name) collect_methods(b, name, out, skip_inst);
         drop_hidden();
         return;
     }
     if (cls->sd->vbases.empty() || cls->sd->bases.size() < 2) {
-        for (const BaseSpec& b : cls->sd->bases) collect_methods(b.ty, name, out);
+        for (const BaseSpec& b : cls->sd->bases) collect_methods(b.ty, name, out, skip_inst);
         return drop_hidden();
     }
     Vec<usize> ends;
-    for (const BaseSpec& b : cls->sd->bases) collect_methods(b.ty, name, out), ends.push_back(out.size());
+    for (const BaseSpec& b : cls->sd->bases) collect_methods(b.ty, name, out, skip_inst), ends.push_back(out.size());
     if (out.size() - from < 2) return drop_hidden();
     auto set_of = [&](usize j) { return std::ranges::upper_bound(ends, j) - ends.begin(); };
     auto hidden = [&](usize i) {
@@ -4262,7 +4329,8 @@ Expr* Parser::method_call_impl(Expr* obj, u32 name, Vec<Expr*>& args, SrcLoc loc
     }
     Scratch<Func*> cand_buf(func_scratch_);
     Vec<Func*>& cands = cand_buf.v;
-    collect_methods(obj->ty, name, cands);
+    bool has_mt = obj->ty->is_class() && has_member_templates(obj->ty);
+    collect_methods(obj->ty, name, cands, has_mt);
     if (conv_ref_) [[unlikely]] {
         if (Type* target = exchange(conv_alias_, nullptr)) {
             if (cands.empty()) {

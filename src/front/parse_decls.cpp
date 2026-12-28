@@ -8237,8 +8237,8 @@ Expr* Parser::qualified_member(Type* cls, SrcLoc loc) {
     const Field* fp = peek(1).kind == Tok::LParen && in_member() ? find_field(cls, name, &fp_off, &fp_via) : nullptr;
     if (peek(1).kind == Tok::LParen && !fp) {
         Vec<Func*> cands;
-        collect_methods(cls, name, cands);
         bool tmpl = has_member_template_named(cls, name);
+        collect_methods(cls, name, cands, tmpl);
         if (name == S_operator_call) {
             auto gl = generic_lambdas_.find(cls->sd);
             bool generic_static = gl != generic_lambdas_.end() && gl->second->is_static;

@@ -27,6 +27,7 @@
 #include "front/sema_classes.cpp"
 #include "front/sema_deduce.cpp"
 #include "front/sema_templates.cpp"
+#include "front/sema_template_ast.cpp"
 #include "front/sema_partial_order.cpp"
 #include "front/sema_lambdas.cpp"
 #include "front/sema_funcptr.cpp"

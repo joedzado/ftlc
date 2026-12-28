@@ -162,15 +162,19 @@ String Parser::type_key(Type* t) {
 }
 
 void Parser::deduce_ret_now(Func* f) {
-    if (f->ty->base == auto_ret_ || f->ty->base == auto_ref_ret_ || f->ty->base == decltype_auto_ret_)
+    if (f->ty->base == auto_ret_ || f->ty->base == auto_ref_ret_ || f->ty->base == decltype_auto_ret_) {
+        bool uneval_now = unevaluated() || in_uneval_deduce_;
+        Override sv_u(in_uneval_deduce_, uneval_now);
+        if (uneval_now && f->ty->base == auto_ret_ && try_deduce_return_type_only(f)) return;
         parse_lazy_for_eval(f);
+    }
 }
 
 static u32 instance_name(const TemplateDef* td, const String& key) {
     thread_local String name;
     name.assign(interner().name(td->name));
     name += '<';
-    if (key.size() > 4096) name += '#', name += hash128(key).hex();
+    if (key.size() > 128) name += '#', name += hash128(key).hex();
     else name += key;
     name += '>';
     return interner().intern(name);
@@ -6595,6 +6599,106 @@ bool Parser::names_incomplete(const Vec<TArg>& args) {
     return any_of(args, [](const TArg& a) { return incomplete_in(a.ty); });
 }
 
+bool Parser::can_fast_subst(const Type* t, const TemplateDef* td) const {
+    if (!t || t->mem_of) return false;
+    if (t == auto_ret_ || t == auto_ref_ret_ || t == decltype_auto_ret_) return true;
+    if (t->kind == TypeKind::TParam)
+        return !t->pack && t->count >= 0 && usize(t->count) < td->params.size() && td->params[t->count].is_type;
+    if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) return can_fast_subst(t->base, td);
+    if (t->kind == TypeKind::Dep) {
+        if (!t->tmpl || t->tmpl->is_alias || t->tmpl->ttp_index >= 0 || t->dep() || !t->tmpl->is_class
+            || t->count == Type::ctad_count)
+            return false;
+        for (const Type* p : t->params) {
+            if (!p) return false;
+            if (p->kind == TypeKind::TParam && p->pack && p->count >= 0 && usize(p->count) < td->params.size()
+                && td->params[p->count].is_type)
+                continue;
+            if (p->kind == TypeKind::Void && p->copy_in) {
+                if (p->vph == 1 && is_value_param(p->count)) {
+                    usize vi = value_param_index(p->count);
+                    if (vi < td->params.size() && !td->params[vi].is_type && !td->params[vi].is_template) continue;
+                    return false;
+                }
+                if (p->vph == 0 && !p->nt_obj() && !p->tmpl) continue;
+                return false;
+            }
+            if (p->kind == TypeKind::Dep && !p->tmpl && p->count == pattern_pack_marker) return false;
+            if (!can_fast_subst(p, td)) return false;
+        }
+        return true;
+    }
+    if (is_dependent(const_cast<Type*>(t))) return false;
+    return t->kind != TypeKind::Array && t->kind != TypeKind::Func;
+}
+
+Type* Parser::subst_sig_type(Type* t, const TemplateDef* td, const Vec<TArg>& args) {
+    if (!t) return nullptr;
+    if (t == auto_ret_ || t == auto_ref_ret_ || t == decltype_auto_ret_) return t;
+    if (t->kind == TypeKind::TParam) {
+        Type* r = args[t->count].ty;
+        if (!r || r->kind == TypeKind::Array || r->kind == TypeKind::Func || r->kind == TypeKind::Ref) return nullptr;
+        return t->cv ? Types::qual(r, u8(r->cv | t->cv)) : r;
+    }
+    if (t->kind == TypeKind::Ptr) {
+        Type* b = subst_sig_type(t->base, td, args);
+        if (!b || b->kind == TypeKind::Ref) return nullptr;
+        Type* r = ptr(t->pcv ? Types::qual(b, u8(b->cv | t->pcv)) : b);
+        return t->cv ? Types::qual(r, u8(r->cv | t->cv)) : r;
+    }
+    if (t->kind == TypeKind::Ref) {
+        Type* b = subst_sig_type(t->base, td, args);
+        if (!b) return nullptr;
+        if (t->copy_in) return b;
+        if (b->kind == TypeKind::Ref) return nullptr;
+        Type* inner = t->pcv ? Types::qual(b, u8(b->cv | t->pcv)) : b;
+        Type* r = ref(inner);
+        if (t->rref) r->rref = true;
+        return r;
+    }
+    if (t->kind == TypeKind::Dep) {
+        Vec<TArg> xs;
+        xs.reserve(t->params.size());
+        for (Type* p : t->params) {
+            if (p->kind == TypeKind::TParam && p->pack) {
+                Type* pk = args[p->count].ty;
+                if (!pk || !is_arg_pack(pk)) return nullptr;
+                for (Type* el : pk->params) xs.push_back(TArg{el, 0});
+            } else if (p->kind == TypeKind::Void && p->copy_in) {
+                if (p->vph == 1) {
+                    usize vi = value_param_index(p->count);
+                    if (td->params[vi].is_pack) {
+                        Type* pk = args[vi].ty;
+                        if (!pk || !is_arg_pack(pk)) return nullptr;
+                        for (Type* el : pk->params) {
+                            if (!el || !el->ntv || el->nt_obj() || el->nt_fn() || el->vph) return nullptr;
+                            TArg a;
+                            a.value = el->count;
+                            a.vty = el->base;
+                            xs.push_back(a);
+                        }
+                    } else {
+                        xs.push_back(args[vi]);
+                    }
+                } else {
+                    TArg a;
+                    a.value = p->count;
+                    a.vty = p->base;
+                    xs.push_back(a);
+                }
+            } else {
+                Type* e = subst_sig_type(p, td, args);
+                if (!e) return nullptr;
+                xs.push_back(TArg{e, 0});
+            }
+        }
+        Type* r = instantiate_class(t->tmpl, std::move(xs));
+        if (!r) return nullptr;
+        return t->cv ? Types::qual(r, u8(r->cv | t->cv)) : r;
+    }
+    return t;
+}
+
 Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     if (args.size() > td->params.size()) return nullptr;
     bool per_file = td->is_static && !td->owner && !td->runtime && tu_main_lines_;
@@ -6616,6 +6720,86 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     } pattern_undo{in_pattern_, exchange(in_pattern_, false)};
     u32 inst_depth = (fn_ ? fn_->inst_depth : 0) + 1;
     if (inst_depth > max_inst_depth) inst_depth_exceeded("function", interner().name(td->name));
+    if (td->fast_sig_state == 1 && !signature_may_fail(td, &args) && !(pattern_undo.v && any_dependent(args))) {
+        const TemplateDef::FastFuncSig* fs = td->fast_sig;
+        decl_types_lazy_ = true;
+        Type* rty = subst_sig_type(fs->ret_pat, td, args);
+        ThinVec<Type*> ptys;
+        ptys.reserve(fs->param_pats.size());
+        bool ok = rty != nullptr;
+        for (usize i = 0; ok && i < fs->param_pats.size(); ++i) {
+            Type* pt = subst_sig_type(fs->param_pats[i], td, args);
+            if (!pt) { ok = false; break; }
+            if (pt->kind == TypeKind::Struct) {
+                incomplete_param_decls_ += pt->sd && !pt->sd->complete;
+                pt = ref(pt);
+                pt->copy_in = true;
+            }
+            ptys.push_back(pt);
+        }
+        decl_types_lazy_ = false;
+        if (ok) {
+            Type* ty = func(rty, std::move(ptys), false);
+            ty->rref = fs->ret_rref;
+            ty->fn_const = fs->fn_const;
+            ty->fn_vol = fs->fn_vol;
+            ty->mref = fs->mref;
+            ty->nx = fs->is_noexcept;
+            Vec<Var*> params;
+            params.reserve(fs->param_names.size());
+            for (usize i = 0; i < fs->param_names.size(); ++i) {
+                Var* v = new_var(fs->param_names[i], ty->params[i]);
+                v->cv = fs->param_cv[i];
+                v->is_const = fs->param_const[i];
+                params.push_back(v);
+            }
+            ThinVec<PlainPair<u32, TArg>> b;
+            pair_params(td->params, args, b);
+            Func* f;
+            if (fs->is_member) {
+                f = make_method(td->owner, fs->name, ty, params, fs->is_static);
+                f->strict_noexcept = fs->strict_noexcept;
+                f->access = td->access;
+                f->declared_inline = fs->is_inline;
+                f->in_class = true;
+                f->constexpr_kind = fs->constexpr_kind;
+                f->lazy = arena().make<LazyBody>(fs->body_pos, params, std::move(b));
+                f->inst_depth = inst_depth;
+                td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
+                f->tmpl_inst = true;
+                f->inst_of = td;
+            } else {
+                add_sret_param(ty, params);
+                f = arena().make<Func>();
+                thread_local String iname;
+                iname.clear();
+                ns_prefix_to(td->ns, iname);
+                iname += interner().name(td->name), iname += '<';
+                if (key.size() > 128) iname += '#', iname += hash128(key).hex();
+                else iname += key;
+                iname += '>';
+                f->name = interner().intern(iname);
+                f->ns = td->ns;
+                f->ty = ty;
+                f->loc = fs->loc;
+                f->hidden = ty->base->is_aggregate() ? 1 : 0;
+                f->constexpr_kind = fs->constexpr_kind;
+                f->ret_cv = fs->ret_cv;
+                f->is_noexcept = fs->is_noexcept;
+                f->strict_noexcept = fs->strict_noexcept;
+                f->noexcept_false = fs->noexcept_false;
+                f->declared_inline = fs->is_inline;
+                f->tmpl_inst = true;
+                f->lazy = arena().make<LazyBody>(fs->body_pos, params, std::move(b));
+                prog_.funcs.push_back(f);
+                f->inst_depth = inst_depth;
+                td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
+                f->inst_of = td;
+            }
+            hit.td = td, hit.args = args, hit.f = f;
+            return f;
+        }
+    }
     if (signature_may_fail(td, &args)) {
         SavedState s = enter_template(td->ns);
         cur_class_ = nullptr;
@@ -6791,6 +6975,42 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         trailing_ret_ = false;
         while (is_ident(S_override) || is_ident(S_final)) next();
         f->lazy = arena().make<LazyBody>(pos_, params, std::move(b));
+        if (td->fast_sig_state == 0 && !td->is_ctor && !td->runtime && !td->def && td->member_specs.empty()
+            && !td->deleted && !xobj && !explicit_conv && !contracts_at && !f->attrs && !f->is_virtual
+            && !f->on_placeholders && toks_[pos_].kind == Tok::LBrace && td->pattern && td->pattern->kind == TypeKind::Func
+            && !td->pattern->variadic && td->pattern->params.size() == params.size() - (f->hidden + (is_static ? 0 : 1))) {
+            usize p0 = f->hidden + (is_static ? 0 : 1);
+            bool ok = !param_rare_ && can_fast_subst(ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_ ? ty->base : td->pattern->base, td);
+            for (usize i = 0; ok && i < td->pattern->params.size(); ++i)
+                ok = can_fast_subst(td->pattern->params[i], td) && !params[p0 + i]->dflt_pos && !params[p0 + i]->restrict_ptr;
+            if (ok) {
+                auto* fs = arena().make<TemplateDef::FastFuncSig>();
+                fs->body_pos = pos_;
+                fs->loc = loc;
+                fs->name = name;
+                fs->ret_pat = (ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_) ? ty->base : td->pattern->base;
+                fs->ret_rref = ty->rref;
+                fs->param_pats = td->pattern->params;
+                for (usize i = 0; i < td->pattern->params.size(); ++i) {
+                    fs->param_names.push_back(params[p0 + i]->name);
+                    fs->param_cv.push_back(params[p0 + i]->cv);
+                    fs->param_const.push_back(params[p0 + i]->is_const);
+                }
+                fs->constexpr_kind = f->constexpr_kind;
+                fs->mref = ty->mref;
+                fs->is_static = is_static;
+                fs->is_inline = is_inline;
+                fs->fn_const = ty->fn_const;
+                fs->fn_vol = ty->fn_vol;
+                fs->is_noexcept = ty->nx;
+                fs->strict_noexcept = f->strict_noexcept;
+                fs->is_member = true;
+                td->fast_sig = fs;
+                td->fast_sig_state = 1;
+            } else {
+                td->fast_sig_state = -1;
+            }
+        }
         if (td->deleted && interner().name(f->method).starts_with("operator ")) deleted_convs_.insert(f);
         f->inst_depth = inst_depth;
         td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
@@ -6880,6 +7100,43 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     if (decl_contracts) [[unlikely]] declare_contracts(f, decl_contracts, decl_params, false, std::move(decl_bindings));
     if (def_contracts) [[unlikely]] declare_contracts(f, def_contracts, params, td->def != nullptr, b);
     f->lazy = arena().make<LazyBody>(pos_, params, std::move(b));
+    if (td->fast_sig_state == 0 && !td->runtime && !td->def && !decl_contracts && !def_contracts && !f->attrs
+        && !f->has_packs && !(pattern_undo.v && any_dependent(args)) && toks_[pos_].kind == Tok::LBrace
+        && td->pattern && td->pattern->kind == TypeKind::Func && !td->pattern->variadic
+        && td->pattern->params.size() == params.size() - f->hidden) {
+        usize p0 = f->hidden;
+        bool ok = !param_rare_ && can_fast_subst(ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_ ? ty->base : td->pattern->base, td);
+        for (usize i = 0; ok && i < td->pattern->params.size(); ++i)
+            ok = can_fast_subst(td->pattern->params[i], td) && !params[p0 + i]->dflt_pos && !params[p0 + i]->restrict_ptr;
+        if (ok) {
+            auto* fs = arena().make<TemplateDef::FastFuncSig>();
+            fs->body_pos = pos_;
+            fs->loc = loc;
+            fs->name = td->name;
+            fs->ret_pat = (ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_) ? ty->base : td->pattern->base;
+            fs->ret_rref = ty->rref;
+            fs->param_pats = td->pattern->params;
+            for (usize i = 0; i < td->pattern->params.size(); ++i) {
+                fs->param_names.push_back(params[p0 + i]->name);
+                fs->param_cv.push_back(params[p0 + i]->cv);
+                fs->param_const.push_back(params[p0 + i]->is_const);
+            }
+            fs->ret_cv = f->ret_cv;
+            fs->constexpr_kind = f->constexpr_kind;
+            fs->mref = ty->mref;
+            fs->is_inline = ds.is_inline;
+            fs->fn_const = ty->fn_const;
+            fs->fn_vol = ty->fn_vol;
+            fs->is_noexcept = sig_noexcept;
+            fs->strict_noexcept = sig_strict;
+            fs->noexcept_false = sig_nx_false;
+            fs->is_member = false;
+            td->fast_sig = fs;
+            td->fast_sig_state = 1;
+        } else {
+            td->fast_sig_state = -1;
+        }
+    }
     prog_.funcs.push_back(f);
     f->inst_depth = inst_depth;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
@@ -9925,7 +10182,44 @@ void Parser::add_member_templates(Type* cls, u32 name, Vec<Expr*>& args, Vec<Fun
     complete_lazy(cls);
     const Vec<TemplateDef*>& named = member_templates_named(cls->sd, name);
     Vec<TemplateDef*> tds;
-    if (!named.empty()) tds = named;
+    if (!named.empty()) {
+        bool indexed = false;
+        usize a0_idx = with_obj ? 1 : 0;
+        if (named.size() >= 16 && args.size() > a0_idx && cls->sd->complete && !ctor_defaults_changed_
+            && args[a0_idx]->kind != ExprKind::InitList && args[a0_idx]->kind != ExprKind::FuncRef
+            && args[a0_idx]->kind != ExprKind::Desig && !is_dependent(args[a0_idx]->ty)) {
+            Type* a0 = unref(args[a0_idx]->ty);
+            if (a0->is_struct() && a0->sd && !a0->sd->lazy && a0->sd->complete && a0->sd->bases.empty() && lacks_conversions(a0)) {
+                MethodIndex* ix = cls->sd->method_index;
+                auto& ai = ix->tmpl_by_arg0[name];
+                if (ai.n < named.size()) {
+                    bool ready = true;
+                    for (usize k = ai.n; k < named.size(); ++k)
+                        if (!named[k]->pattern) { ready = false; break; }
+                    if (ready) {
+                        for (; ai.n < named.size(); ++ai.n) {
+                            TemplateDef* td = named[ai.n];
+                            Type* p0 = !td->xobj && td->pattern->kind == TypeKind::Func && !td->pattern->params.empty() && fixed_param(td, 0)
+                                ? unref(td->pattern->params[0]) : nullptr;
+                            const MethodIndex* bits = p0 && p0->is_struct() && p0->sd && !p0->sd->lazy && p0->sd->complete
+                                ? conversion_bits(p0->sd) : nullptr;
+                            if (bits && bits->closed && !is_rt_scalar(p0) && !is_function_wrapper(p0))
+                                ai.exact[p0->sd].push_back(td);
+                            else
+                                ai.other.push_back(td);
+                        }
+                    }
+                }
+                if (ai.n == named.size()) {
+                    if (auto it = ai.exact.find(a0->sd); it != ai.exact.end())
+                        tds.insert(tds.end(), it->second.begin(), it->second.end());
+                    tds.insert(tds.end(), ai.other.begin(), ai.other.end());
+                    indexed = true;
+                }
+            }
+        }
+        if (!indexed) tds = named;
+    }
     if (!tds.empty() && !out.empty()) {
         u32 mark = ++cand_mark_;
         for (TemplateDef* td : tds) td->cand_mark = mark;
