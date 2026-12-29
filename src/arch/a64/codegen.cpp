@@ -5117,6 +5117,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     A64Asm& a = s_->entry.a;
     pie_output = target_os_macos || opts_.pie;
+    if (m.relocatable) return;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
     tls_bound = 64;

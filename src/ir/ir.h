@@ -951,6 +951,8 @@ struct Module {
     UnorderedMap<String, Pair<u32, u32>> dylib_versions;
     Vec<String> rpaths;
     bool shared_lib = false;
+    bool relocatable = false;
+    UnorderedMap<i32, String> reloc_ext_vars;
     String install_name;
 #if defined(FTL_OS_MACOS)
     struct DarwinExportThunk {

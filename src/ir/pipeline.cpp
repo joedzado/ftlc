@@ -1123,6 +1123,8 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         fold_unwritten_globals(m);
     }
     if (level >= 2) propagate_constant_arguments(m);
+    for (const auto& [f, _] : m.host_exports) f->arg_pieces.clear(), f->reg_ret = false;
+    for (const auto& [_, f] : m.ftlc_exports_for_obj) f->arg_pieces.clear(), f->reg_ret = false;
     pass_in_registers(m);
     if constexpr (target_has_two_word_return) return_in_registers(m);
     else

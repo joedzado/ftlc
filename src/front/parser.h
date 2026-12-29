@@ -22,6 +22,7 @@ struct ParseSetup {
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
     bool shared_lib = false;
+    int extra_rt_pipe_fd = -1;
 };
 extern ParseSetup parse_setup;
 

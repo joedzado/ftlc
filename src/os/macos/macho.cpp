@@ -181,11 +181,308 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 
 usize text_start(const LinkImage& img) { return (headers_size + img.code_align - 1) & ~usize(img.code_align - 1); }
 
+void write_macho_object(const char* path, LinkImage& img, IR::Module& m) {
+    Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0), has_cb_reloc(m.globals.size(), 0);
+    Vec<i32> work;
+    auto mark_live = [&](bool is_string, i32 k) {
+        if (k < 0) return;
+        u8& l = (is_string ? str_live : glob_live)[usize(k)];
+        if (!l && !is_string) work.push_back(k);
+        l = 1;
+    };
+    for (const auto& [gi, _] : m.host_var_exports) mark_live(false, gi);
+    for (const auto& r : m.host_cb_relocs)
+        if (r.global >= 0 && usize(r.global) < m.globals.size()) has_cb_reloc[usize(r.global)] = 1;
+    for (const Reloc& r : img.relocs)
+        if (r.kind != RelocKind::A64Call26) mark_live(r.is_string, r.index);
+    while (!work.empty()) {
+        i32 k = take_back(work);
+        if (m.reloc_ext_vars.contains(k) || m.host_var_imports.contains(k)) continue;
+        for (const Global::Reloc& gr : m.globals[usize(k)].relocs)
+            if (gr.global_index >= 0) mark_live(false, gr.global_index);
+            else if (gr.string_index >= 0) mark_live(true, gr.string_index);
+    }
+
+    struct ObjSecOut {
+        StringView sect, seg;
+        u32 align_log2 = 4, flags = 0;
+        bool zerofill = false;
+        u64 orig_addr = 0, size = 0;
+        Vec<u8> bytes;
+        Vec<Pair<u32, u32>> relocs;
+    };
+    auto align_up = [](u64 v, u64 al) { return al <= 1 ? v : (v + al - 1) & ~(al - 1); };
+    auto put_bytes = [&](ObjSecOut& s, const void* p, usize n, u32 al) -> u64 {
+        u64 off = align_up(s.bytes.size(), al);
+        if (off > s.bytes.size()) s.bytes.resize(usize(off), 0);
+        if (n > 0) s.bytes.insert(s.bytes.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        return off;
+    };
+    auto put_reloc = [](ObjSecOut& s, u32 addr, u32 sym_or_sect, u32 pcrel, u32 length, u32 is_ext, u32 type) {
+        u32 w2 = (sym_or_sect & 0xffffffu) | (pcrel << 24) | (length << 25) | (is_ext << 27) | (type << 28);
+        s.relocs.push_back({addr, w2});
+    };
+
+    ObjSecOut sec_text{"__text", "__TEXT", u32(std::countr_zero(max<u32>(16, img.code_align))), 0x80000400u, false};
+    if (img.code_size > 0) sec_text.bytes.assign(img.code, img.code + img.code_size);
+    ObjSecOut sec_const{"__const", "__TEXT", 4, 0, false};
+    ObjSecOut sec_dconst{"__const", "__DATA_CONST", 4, 0, false};
+    ObjSecOut sec_data{"__data", "__DATA", 4, 0, false};
+    ObjSecOut sec_bss{"__bss", "__DATA", 4, 0x1u, true};
+
+    Vec<u64> str_off(m.strings.size(), 0);
+    for (usize i = 0; i < m.strings.size(); ++i)
+        if (str_live[i]) str_off[i] = put_bytes(sec_const, m.strings[i].c_str(), m.strings[i].size() + 1, 1);
+
+    enum : u8 { SecNone = 0, SecText, SecConst, SecDConst, SecData, SecBss };
+    Vec<u8> glob_sec(m.globals.size(), SecNone);
+    Vec<u64> glob_off(m.globals.size(), 0);
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        if (!glob_live[i] || m.reloc_ext_vars.contains(i32(i))) continue;
+        const Global& g = m.globals[i];
+        u32 al = max<u32>(1, g.align);
+        if (m.host_var_imports.contains(i32(i))) {
+            u64 z = 0;
+            glob_sec[i] = SecDConst;
+            glob_off[i] = put_bytes(sec_dconst, &z, 8, 8);
+        } else if (g.zero) {
+            glob_sec[i] = SecBss;
+            u64 off = align_up(sec_bss.size, al);
+            glob_off[i] = off;
+            sec_bss.size = off + g.size;
+        } else if (g.readonly && g.relocs.empty() && !has_cb_reloc[i]) {
+            glob_sec[i] = SecConst;
+            glob_off[i] = put_bytes(sec_const, g.data.data(), g.data.size(), al);
+            if (g.size > g.data.size()) sec_const.bytes.resize(usize(glob_off[i] + g.size), 0);
+        } else if (g.readonly || g.name.starts_with("__ftl_cb.")) {
+            glob_sec[i] = SecDConst;
+            glob_off[i] = put_bytes(sec_dconst, g.data.data(), g.data.size(), al);
+            if (g.size > g.data.size()) sec_dconst.bytes.resize(usize(glob_off[i] + g.size), 0);
+        } else {
+            glob_sec[i] = SecData;
+            glob_off[i] = put_bytes(sec_data, g.data.data(), g.data.size(), al);
+            if (g.size > g.data.size()) sec_data.bytes.resize(usize(glob_off[i] + g.size), 0);
+        }
+    }
+
+    sec_text.size = sec_text.bytes.size();
+    sec_const.size = sec_const.bytes.size();
+    sec_dconst.size = sec_dconst.bytes.size();
+    sec_data.size = sec_data.bytes.size();
+
+    ObjSecOut* all_secs[5] = {&sec_text, &sec_const, &sec_dconst, &sec_data, &sec_bss};
+    u8 sec_idx[6] = {};
+    Vec<ObjSecOut*> out_secs;
+    u64 vm_cur = 0;
+    for (u8 k = 0; k < 5; ++k) {
+        if (all_secs[k]->size == 0) continue;
+        vm_cur = align_up(vm_cur, u64{1} << all_secs[k]->align_log2);
+        all_secs[k]->orig_addr = vm_cur;
+        vm_cur += all_secs[k]->size;
+        out_secs.push_back(all_secs[k]);
+        sec_idx[k + 1] = u8(out_secs.size());
+    }
+
+    struct NlistOut {
+        u32 strx;
+        u8 type, sect;
+        u16 desc;
+        u64 value;
+    };
+    Vec<NlistOut> syms;
+    String strtab(1, '\0');
+    auto add_sym = [&](StringView name, u8 type, u8 sect, u16 desc, u64 value) -> u32 {
+        u32 strx = u32(strtab.size());
+        strtab.append(name.data(), name.size());
+        strtab += '\0';
+        u32 idx = u32(syms.size());
+        syms.push_back({strx, type, sect, desc, value});
+        return idx;
+    };
+
+    StringSet seen_ext;
+    UnorderedMap<const Function*, u32> func_sym;
+    for (const auto& [f, name] : m.host_exports) {
+        if (f->text_pos < 0 || !sec_idx[SecText]) continue;
+        String raw = "_" + name;
+        if (!seen_ext.insert(raw).second) continue;
+        func_sym.try_emplace(f, add_sym(raw, 0x0fu, sec_idx[SecText], 0, sec_text.orig_addr + u64(f->text_pos)));
+    }
+    Vec<u32> glob_sym(m.globals.size(), ~0u);
+    for (const auto& [gi, name] : m.host_var_exports) {
+        if (gi < 0 || usize(gi) >= m.globals.size() || !glob_live[usize(gi)]) continue;
+        u8 s = glob_sec[usize(gi)];
+        if (!s || !sec_idx[s]) continue;
+        String raw = "_" + name;
+        if (!seen_ext.insert(raw).second) continue;
+        glob_sym[usize(gi)] = add_sym(raw, 0x0fu, sec_idx[s], 0, all_secs[s - 1]->orig_addr + glob_off[usize(gi)]);
+    }
+    UnorderedMap<String, u32> undef_syms;
+    auto undef_sym = [&](const String& raw_name, bool weak) -> u32 {
+        auto [it, fresh] = undef_syms.try_emplace(raw_name, 0);
+        if (fresh) it->second = add_sym(raw_name, 0x01u, 0, weak ? 0x0040u : 0u, 0);
+        else if (!weak) syms[it->second].desc &= ~0x0040u;
+        return it->second;
+    };
+    Vec<u32> str_sym(m.strings.size(), ~0u);
+    auto sym_for_string = [&](i32 si) -> u32 {
+        u32& slot = str_sym[usize(si)];
+        if (slot == ~0u)
+            slot = add_sym("L.s" + std::to_string(si), 0x0eu, sec_idx[SecConst], 0, sec_const.orig_addr + str_off[usize(si)]);
+        return slot;
+    };
+    auto sym_for_global = [&](i32 gi) -> u32 {
+        if (auto it = m.reloc_ext_vars.find(gi); it != m.reloc_ext_vars.end())
+            return undef_sym(it->second, false);
+        u32& slot = glob_sym[usize(gi)];
+        if (slot == ~0u) {
+            u8 s = glob_sec[usize(gi)];
+            slot = add_sym("L.g" + std::to_string(gi), 0x0eu, sec_idx[s], 0, all_secs[s - 1]->orig_addr + glob_off[usize(gi)]);
+        }
+        return slot;
+    };
+    auto sym_for_func = [&](const Function* f) -> u32 {
+        if (f->text_pos >= 0) {
+            auto [it, fresh] = func_sym.try_emplace(f, 0);
+            if (fresh)
+                it->second = add_sym("L.f" + std::to_string(syms.size()), 0x0eu, sec_idx[SecText], 0,
+                                     sec_text.orig_addr + u64(f->text_pos));
+            return it->second;
+        }
+        String raw;
+        if (auto it = m.host_imports.find(f); it != m.host_imports.end()) raw = "_" + it->second.second;
+        else if (target_host_function(f->name)) raw = "_" + f->name.substr(target_host_prefixes[0].prefix.size());
+        else raw = "_" + f->name;
+        return undef_sym(raw, m.weak_host_imports.contains(f));
+    };
+
+    for (const Reloc& r : img.relocs) {
+        switch (r.kind) {
+            case RelocKind::A64Call26: {
+                if (r.func->text_pos >= 0) {
+                    i64 off = i64(r.func->text_pos) - i64(r.at);
+                    u32 w;
+                    std::memcpy(&w, sec_text.bytes.data() + r.at, 4);
+                    w = (w & 0xFC000000u) | (u32(off >> 2) & 0x03FFFFFFu);
+                    std::memcpy(sec_text.bytes.data() + r.at, &w, 4);
+                } else {
+                    put_reloc(sec_text, r.at, sym_for_func(r.func), 1, 2, 1, 2);
+                }
+                break;
+            }
+            case RelocKind::A64AdrPage21: {
+                if (r.addend != 0) put_reloc(sec_text, r.at, u32(r.addend) & 0xffffffu, 0, 2, 0, 10);
+                u32 sym = r.is_string ? sym_for_string(r.index) : sym_for_global(r.index);
+                put_reloc(sec_text, r.at, sym, 1, 2, 1, 3);
+                break;
+            }
+            case RelocKind::A64Lo12: {
+                if (r.addend != 0) put_reloc(sec_text, r.at, u32(r.addend) & 0xffffffu, 0, 2, 0, 10);
+                u32 sym = r.is_string ? sym_for_string(r.index) : sym_for_global(r.index);
+                put_reloc(sec_text, r.at, sym, 0, 2, 1, 4);
+                break;
+            }
+            default: fatal("internal: relocation %d in a Mach-O object", int(r.kind));
+        }
+    }
+
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        if (!glob_live[i] || m.reloc_ext_vars.contains(i32(i))) continue;
+        u8 s = glob_sec[i];
+        if (s != SecDConst && s != SecData) continue;
+        ObjSecOut& sec = *all_secs[s - 1];
+        if (auto it = m.host_var_imports.find(i32(i)); it != m.host_var_imports.end()) {
+            u32 sym = undef_sym("_" + it->second.second, m.weak_var_imports.contains(i32(i)));
+            put_reloc(sec, u32(glob_off[i]), sym, 0, 3, 1, 0);
+            continue;
+        }
+        for (const Global::Reloc& gr : m.globals[i].relocs) {
+            u64 off = glob_off[i] + gr.offset;
+            i64 add = gr.addend;
+            std::memcpy(sec.bytes.data() + off, &add, 8);
+            u32 sym = gr.global_index >= 0 ? sym_for_global(gr.global_index) : sym_for_string(gr.string_index);
+            put_reloc(sec, u32(off), sym, 0, 3, 1, 0);
+        }
+    }
+    for (const auto& cb : m.host_cb_relocs) {
+        if (cb.global < 0 || usize(cb.global) >= m.globals.size() || !glob_live[usize(cb.global)]) continue;
+        u8 s = glob_sec[usize(cb.global)];
+        if (s != SecDConst && s != SecData) continue;
+        ObjSecOut& sec = *all_secs[s - 1];
+        u64 off = glob_off[usize(cb.global)] + cb.offset;
+        u64 z = 0;
+        std::memcpy(sec.bytes.data() + off, &z, 8);
+        put_reloc(sec, u32(off), sym_for_func(cb.wrapper), 0, 3, 1, 0);
+    }
+
+    u32 seg_cmd_size = u32(72 + 80 * out_secs.size());
+    u32 sym_cmd_size = 24;
+    u32 sizeofcmds = seg_cmd_size + sym_cmd_size;
+    u64 data_off = align_up(32 + sizeofcmds, 16);
+    Vec<u64> sec_foff(out_secs.size(), 0);
+    u64 cur = data_off;
+    for (usize i = 0; i < out_secs.size(); ++i) {
+        if (out_secs[i]->zerofill) continue;
+        cur = align_up(cur, u64{1} << out_secs[i]->align_log2);
+        sec_foff[i] = cur;
+        cur += out_secs[i]->size;
+    }
+    u64 filesize = cur - data_off;
+    Vec<u64> sec_reloff(out_secs.size(), 0);
+    for (usize i = 0; i < out_secs.size(); ++i) {
+        if (out_secs[i]->relocs.empty()) continue;
+        cur = align_up(cur, 4);
+        sec_reloff[i] = cur;
+        cur += out_secs[i]->relocs.size() * 8;
+    }
+    cur = align_up(cur, 8);
+    u32 symoff = u32(cur);
+    cur += syms.size() * 16;
+    u32 stroff = u32(cur);
+    u32 strsize = u32(strtab.size());
+    cur += strsize;
+
+    String out;
+    out.reserve(usize(cur));
+    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, 1u, 2u, sizeofcmds, 0u, 0u}) put_le(out, v);
+    put_le<u32>(out, 0x19u), put_le<u32>(out, seg_cmd_size);
+    put_name16(out, "");
+    for (u64 v : {u64{0}, vm_cur, data_off, filesize}) put_le(out, v);
+    for (u32 v : {7u, 7u, u32(out_secs.size()), 0u}) put_le(out, v);
+    for (usize i = 0; i < out_secs.size(); ++i) {
+        const ObjSecOut& s = *out_secs[i];
+        put_name16(out, s.sect), put_name16(out, s.seg);
+        put_le(out, s.orig_addr), put_le(out, s.size);
+        for (u32 v : {u32(sec_foff[i]), s.align_log2, u32(sec_reloff[i]), u32(s.relocs.size()), s.flags, 0u, 0u, 0u})
+            put_le(out, v);
+    }
+    for (u32 v : {0x02u, sym_cmd_size, symoff, u32(syms.size()), stroff, strsize}) put_le(out, v);
+    for (usize i = 0; i < out_secs.size(); ++i) {
+        if (out_secs[i]->zerofill) continue;
+        out.resize(usize(sec_foff[i]), '\0');
+        out.append(reinterpret_cast<const char*>(out_secs[i]->bytes.data()), out_secs[i]->bytes.size());
+    }
+    for (usize i = 0; i < out_secs.size(); ++i) {
+        if (out_secs[i]->relocs.empty()) continue;
+        out.resize(usize(sec_reloff[i]), '\0');
+        for (auto [addr, w2] : out_secs[i]->relocs) put_le(out, addr), put_le(out, w2);
+    }
+    out.resize(symoff, '\0');
+    for (const NlistOut& n : syms) {
+        put_le(out, n.strx);
+        out += char(n.type), out += char(n.sect);
+        put_le(out, n.desc), put_le(out, n.value);
+    }
+    out.append(strtab.data(), strtab.size());
+    write_output_file(path, {out}, false);
+}
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    if (m.relocatable) {
+        write_macho_object(path, img, m);
+        return;
+    }
     const u64 base_addr = m.shared_lib ? 0 : exe_image_base;
-<<<<<<< HEAD
-    usize text_off = text_start(img);
-=======
     usize native_text_est = 0;
     if (m.native_objs && !m.native_objs->empty()) {
         for (const auto& obj : m.native_objs->objects)
@@ -211,10 +508,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             }
         }
     }
-    usize pre_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
+    usize pre_off = text_start(img);
     usize pre_size = pre_veneer_fns.size() * 12;
     usize text_off = pre_size ? ((pre_off + pre_size + img.code_align - 1) & ~usize(img.code_align - 1)) : pre_off;
->>>>>>> 7973684 (a64-macos: emit pre/post-text ARM64 long-branch veneers for >128MB __text binaries)
     u64 text_addr = base_addr + text_off;
     u64 pre_addr = base_addr + pre_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);

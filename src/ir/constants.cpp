@@ -1813,6 +1813,8 @@ void propagate_constant_arguments(Module& m) {
         for (const auto& [f, fixes] : *m.asm_fixes)
             for (const AsmFix& x : fixes)
                 if (x.fn) from_asm.insert(x.fn);
+    for (const auto& [f, _] : m.host_exports) from_asm.insert(f);
+    for (const auto& [_, f] : m.ftlc_exports_for_obj) from_asm.insert(f);
     usize n = m.funcs.size();
     UnorderedMap<const Function*, u32> pos;
     pos.reserve(n);

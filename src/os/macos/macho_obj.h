@@ -280,8 +280,10 @@ struct NativeObjSet {
 
     void register_object(Unique<MachoObject> obj) {
         usize oidx = objects.size();
-        for (usize si = 0; si < obj->symbols.size(); ++si) {
-            const ObjSymbol& s = obj->symbols[si];
+        objects.push_back(std::move(obj));
+        const MachoObject& cur = *objects[oidx];
+        for (usize si = 0; si < cur.symbols.size(); ++si) {
+            const ObjSymbol& s = cur.symbols[si];
             if ((s.type & 0xe0u) != 0 || !s.is_ext() || s.name.empty()) continue;
             if (s.is_sect() || s.is_common()) {
                 auto [it, fresh] = defined.try_emplace(s.name, Pair<usize, usize>{oidx, si});
@@ -292,7 +294,6 @@ struct NativeObjSet {
                 }
             }
         }
-        objects.push_back(std::move(obj));
     }
 
     // Pulls archive members on demand until no unresolved symbol in `wanted` (plus transitive object undefs) matches.

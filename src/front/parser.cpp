@@ -167,6 +167,38 @@ Program Parser::run() {
         if (!ls.var->referenced) ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
     for (auto [g, c] : constinit_later_)
         if (g->referenced) constinit_dynamic(g, c, g->loc);
+    if (parse_setup.extra_rt_pipe_fd >= 0) {
+        String buf;
+        char tmp[4096];
+        for (isize n; (n = ::read(parse_setup.extra_rt_pipe_fd, tmp, sizeof tmp)) > 0;) buf.append(tmp, usize(n));
+        ::close(parse_setup.extra_rt_pipe_fd);
+        parse_setup.extra_rt_pipe_fd = -1;
+        UnorderedSet<u32> want_f, want_v;
+        usize p = 0;
+        while (p < buf.size()) {
+            usize nl = buf.find('\n', p);
+            if (nl == String::npos) nl = buf.size();
+            StringView ln(buf.data() + p, nl - p);
+            p = nl + 1;
+            if (ln.size() < 2) continue;
+            char kind = ln[0];
+            StringView name = ln.substr(1);
+            if (name == "__ftl_errno_loc" || name.starts_with("__darwin_")) continue;
+            u32 sym = interner().intern(name);
+            demand_records(sym);
+            if (decl_open_ && pending(sym)) declare_pending(sym, 2);
+            if (kind == 'F') want_f.insert(sym);
+            else if (kind == 'V') want_v.insert(sym);
+        }
+        for (Func* f : prog_.funcs)
+            if (want_f.contains(f->name) && (f->body || f->lazy)) {
+                use(f);
+                if (!contains(prog_.roots, f)) prog_.roots.push_back(f);
+            }
+        for (Var* v : prog_.globals)
+            if (v && want_v.contains(v->name)) v->referenced = true;
+        drain_lazy();
+    }
     wrap_main_for_statics();
     if (Func* f = runtime_func(HookId::rt_tls_init); f && !f->body)
         f->body = mk_stmt(StmtKind::Block, {});

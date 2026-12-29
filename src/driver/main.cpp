@@ -267,6 +267,11 @@ struct Options {
     bool explicit_static = false;
     bool no_glibc_bridge = false;
     bool shared_lib = false;
+    bool emit_macho_obj = false;
+    int rt_pipe_fd = -1;
+    pid_t c_child_pid = -1;
+    int c_child_pipe_fd = -1;
+    String c_child_obj_path;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -992,6 +997,11 @@ Options parse_args(int argc, char** argv) {
             o.install_name = argv[++i];
         } else if (Ftl::target_os_macos && a == "-dynamiclib") {
             o.shared_lib = true;
+        } else if (Ftl::target_os_macos && a == "--internal-macho-obj") {
+            o.emit_macho_obj = true;
+            o.shared_lib = true;
+        } else if (Ftl::target_os_macos && a.starts_with("--internal-rt-pipe=")) {
+            o.rt_pipe_fd = std::atoi(a.c_str() + 19);
         } else if (Ftl::target_os_macos && (a == "-F" || a == "-iframework") && i + 1 < argc) {
             o.framework_dirs.push_back(argv[++i]);
         } else if (Ftl::target_os_macos && a.starts_with("-F") && a.size() > 2) {
@@ -3458,8 +3468,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.shared_lib;
     parse_setup.shared_lib = !object && !opt.assembly && opt.shared_lib;
+    parse_setup.extra_rt_pipe_fd = opt.c_child_pipe_fd;
+    opt.c_child_pipe_fd = -1;
     Program prog = parse(lx, user_start, cxx);
     parse_setup.shared_lib = false;
+    parse_setup.extra_rt_pipe_fd = -1;
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3520,13 +3533,33 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
 #if defined(FTL_OS_MACOS)
     Unique<Ftl::Macos::NativeObjSet> native_objs;
-    if (!opt.native_obj_inputs.empty() && !opt.assembly) {
+    if (opt.c_child_pid > 0) {
+        int st = 0;
+        while (::waitpid(opt.c_child_pid, &st, 0) < 0 && errno == EINTR) {}
+        opt.c_child_pid = -1;
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
+            ::unlink(opt.c_child_obj_path.c_str());
+            return 77;
+        }
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            ::unlink(opt.c_child_obj_path.c_str());
+            return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        }
         native_objs = std::make_unique<Ftl::Macos::NativeObjSet>();
+        String err;
+        String bytes = read_file(opt.c_child_obj_path.c_str());
+        ::unlink(opt.c_child_obj_path.c_str());
+        if (!native_objs->add_file(opt.c_child_obj_path, bytes, false, err)) Ftl::fatal("%s", err.c_str());
+    }
+    if (!opt.native_obj_inputs.empty() && !opt.assembly) {
+        if (!native_objs) native_objs = std::make_unique<Ftl::Macos::NativeObjSet>();
         for (const auto& [opath, is_arch] : opt.native_obj_inputs) {
             String err;
             String bytes = read_file(opath.c_str());
             if (!native_objs->add_file(opath, bytes, is_arch, err)) Ftl::fatal("%s", err.c_str());
         }
+    }
+    if (native_objs && !native_objs->empty()) {
         // Ensure FTLC extern "C" functions referenced by eager native .o files are rooted before IR::lower.
         StringSet eager_undefs;
         for (const auto& obj : native_objs->objects)
@@ -3535,8 +3568,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     eager_undefs.insert(s.name.substr(1));
         if (!eager_undefs.empty()) {
             for (Func* f : prog.funcs) {
-                if (!f->body || (f->runtime && !f->user_def) || (f->attrs & Ftl::FnAttr::Internal)) continue;
-                if (cxx && !f->c_linkage && !f->extern_c) continue;
+                if (!f->body || (f->attrs & Ftl::FnAttr::Internal)) continue;
+                if (f->runtime && !f->user_def && opt.c_child_obj_path.empty()) continue;
+                if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
                 StringView n = interner().name(f->name);
                 if (f->extern_c)
                     if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
@@ -3554,7 +3588,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 return n == name;
             });
             if (it != prog.funcs.end()) {
-                prog.host_names[*it][2] = interner().intern(name) + 1;
+                if (!opt.emit_macho_obj) prog.host_names[*it][2] = interner().intern(name) + 1;
                 if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
             }
         }
@@ -3573,8 +3607,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (f->extern_c)
                     if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
                 if (n.empty() || n == "main" || n.starts_with("__ftl_")) continue;
-                if (!Ftl::Macos::CAbiAst::from_func(f).valid) continue;
-                prog.host_names[f][2] = interner().intern(n) + 1;
+                if (!opt.emit_macho_obj) {
+                    if (!Ftl::Macos::CAbiAst::from_func(f).valid) continue;
+                    prog.host_names[f][2] = interner().intern(n) + 1;
+                }
                 if (!contains(prog.roots, f)) prog.roots.push_back(f);
             }
         }
@@ -3626,7 +3662,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
-    lo.has_dylibs = !opt.dylibs.empty() || !opt.native_obj_inputs.empty() || opt.shared_lib;
+    lo.has_dylibs = !opt.dylibs.empty() || !opt.native_obj_inputs.empty() || (native_objs && !native_objs->empty()) || opt.shared_lib;
 #if defined(FTL_OS_MACOS)
     Vec<Pair<const Ftl::Var*, Ftl::Func*>> undefined_vars;
     if (lo.link && lo.has_dylibs) lo.undefined_vars = &undefined_vars;
@@ -3638,7 +3674,114 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 #if defined(FTL_OS_MACOS)
     mod.rpaths = opt.rpaths;
     mod.shared_lib = opt.shared_lib;
+    mod.relocatable = opt.emit_macho_obj;
     mod.install_name = opt.install_name;
+    if (opt.emit_macho_obj) {
+        StringSet export_names;
+        for (const Func* f : prog.funcs) {
+            if (!f->body || (f->runtime && !f->user_def) || f->dispatcher || f->implicit
+                || (f->attrs & Ftl::FnAttr::Internal) || (f->cls && !f->is_static))
+                continue;
+            StringView n = interner().name(f->name);
+            if (n.empty() || n == "main" || n.starts_with("__ftl_")) continue;
+            export_names.insert(String(n));
+        }
+        for (IR::Function* f : mod.funcs)
+            if ((!f->is_runtime || f->user_body) && !f->blocks.empty() && export_names.contains(f->name))
+                mod.host_exports.push_back({f, f->name});
+        auto is_rt_global_name = [](StringView gn) {
+            return gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ";
+        };
+        auto is_ext_rt_func = [](const IR::Function* f) {
+            if (!f->is_runtime || f->user_body) return false;
+            if (f->declared_inline || f->always_inline || f->is_va) return false;
+            StringView n = f->name;
+            if (n.starts_with("__builtin_") || n.starts_with("S_IS") || n.starts_with("__ftl_cb.")
+                || n.starts_with("__ftl_export.") || n.starts_with("__ftl_fnptr") || n.starts_with("__ftl_u128_")
+                || n == "__ftl_zone_size" || n.starts_with("malloc_zone_") || n.starts_with("malloc_default_")
+                || n.starts_with("malloc_create_") || n.starts_with("malloc_destroy_") || n.starts_with("malloc_set_"))
+                return false;
+            return true;
+        };
+        UnorderedSet<i32> rt_global_ids;
+        for (usize i = 0; i < mod.globals.size(); ++i)
+            if (!mod.globals[i].tls && is_rt_global_name(mod.globals[i].name)) rt_global_ids.insert(i32(i));
+        i32 errno_g = -1;
+        for (usize i = 0; i < mod.globals.size(); ++i)
+            if (mod.globals[i].tls && mod.globals[i].name == "errno") {
+                errno_g = i32(i);
+                break;
+            }
+        IR::Function* fn_errno = nullptr;
+        StringSet rt_funcs, rt_vars;
+        auto need_errno = [&]() -> IR::Function* {
+            if (!fn_errno) {
+                fn_errno = new IR::Function;
+                fn_errno->name = "__ftl_errno_loc";
+                fn_errno->ret_ty = IR::Ty::I64;
+                fn_errno->is_runtime = true;
+                fn_errno->undefined = true;
+                rt_funcs.insert("__ftl_errno_loc");
+            }
+            return fn_errno;
+        };
+        for (IR::Function* f : mod.funcs) {
+            if (is_ext_rt_func(f)) continue;
+            for (IR::Block* b : f->blocks)
+                for (IR::Inst* i : b->insts) {
+                    if (i->op == IR::Op::GlobalAddr && i->imm >= 0 && usize(i->imm) < mod.globals.size()) {
+                        i32 gi = i32(i->imm);
+                        if (gi == errno_g) {
+                            i->set_op(IR::Op::Call);
+                            i->callee = need_errno();
+                        } else if (mod.globals[usize(gi)].tls) {
+                            if (!f->is_runtime || f->user_body) {
+                                if (opt.rt_pipe_fd >= 0) ::close(opt.rt_pipe_fd);
+                                ::_exit(77);
+                            }
+                        } else if (rt_global_ids.contains(gi)) {
+                            const String& gn = mod.globals[usize(gi)].name;
+                            if (!gn.empty()) {
+                                rt_vars.insert(gn);
+                                mod.reloc_ext_vars[gi] = "_" + gn;
+                            }
+                        }
+                    } else if (i->op == IR::Op::Call && i->callee && is_ext_rt_func(i->callee)) {
+                        rt_funcs.insert(i->callee->name);
+                    }
+                }
+        }
+        for (usize gi = 0; gi < mod.globals.size(); ++gi) {
+            if (rt_global_ids.contains(i32(gi))) continue;
+            for (const IR::Global::Reloc& gr : mod.globals[gi].relocs)
+                if (gr.global_index >= 0 && rt_global_ids.contains(gr.global_index)) {
+                    const String& gn = mod.globals[usize(gr.global_index)].name;
+                    if (!gn.empty()) {
+                        rt_vars.insert(gn);
+                        mod.reloc_ext_vars[gr.global_index] = "_" + gn;
+                    }
+                }
+        }
+        if (opt.rt_pipe_fd >= 0) {
+            String msg;
+            for (const String& n : rt_funcs) msg += 'F', msg += n, msg += '\n';
+            for (const String& n : rt_vars) msg += 'V', msg += n, msg += '\n';
+            usize off = 0;
+            while (off < msg.size()) {
+                isize w = ::write(opt.rt_pipe_fd, msg.data() + off, msg.size() - off);
+                if (w <= 0) break;
+                off += usize(w);
+            }
+            ::close(opt.rt_pipe_fd);
+            opt.rt_pipe_fd = -1;
+        }
+        for (IR::Function* f : mod.funcs)
+            if (f != mod.main && is_ext_rt_func(f)) {
+                f->blocks.clear();
+                f->undefined = true;
+            }
+        erase_if(mod.funcs, [&](const IR::Function* f) { return f != mod.main && f->blocks.empty(); });
+    }
     if (opt.shared_lib && opt.exports.empty()) {
         for (const Ftl::Var* g : prog.globals) {
             if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static)
@@ -3760,9 +3903,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         UnorderedMap<String, Func*> ftlc_c_funcs;
         for (Func* f : prog.funcs) {
-            if (!f->body || !f->lower_node || (f->runtime && !f->user_def) || (f->attrs & Ftl::FnAttr::Internal))
+            if (!f->body || !f->lower_node || (f->attrs & Ftl::FnAttr::Internal))
                 continue;
-            if (cxx && !f->c_linkage && !f->extern_c) continue;
+            if (f->runtime && !f->user_def && opt.c_child_obj_path.empty()) continue;
+            if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
             StringView n = interner().name(f->name);
             if (f->extern_c)
                 if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
@@ -3772,9 +3916,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (const Ftl::Var* g : prog.globals) {
             if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static)
                 continue;
-            if (!prog.external_vars.contains(g)) continue;
             StringView gn = interner().name(g->name);
-            if (gn.empty() || gn.starts_with("__") || gn.find_first_of(".<> :") != StringView::npos) continue;
+            bool is_rt = gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ" || gn.starts_with("__ftl_");
+            if (opt.c_child_obj_path.empty() && !prog.external_vars.contains(g)) continue;
+            if (!opt.c_child_obj_path.empty() && !is_rt && !prog.external_vars.contains(g)) continue;
+            if (gn.empty() || (!is_rt && gn.starts_with("__")) || gn.find_first_of(".<> :") != StringView::npos) continue;
             ftlc_c_vars.try_emplace("_" + String(gn), g->id);
         }
         for (const auto& obj : native_objs->objects) {
@@ -3784,6 +3930,32 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (mod.ftlc_exports_for_obj.contains(s.name) || mod.ftlc_vars_for_obj.contains(s.name)
                     || mod.obj_dylib_imports.contains(s.name))
                     continue;
+                if (!opt.c_child_obj_path.empty() && s.name == "___ftl_errno_loc") {
+                    i32 errno_g = -1;
+                    for (usize gi = 0; gi < mod.globals.size(); ++gi)
+                        if (mod.globals[gi].tls && mod.globals[gi].name == "errno") {
+                            errno_g = i32(gi);
+                            break;
+                        }
+                    if (errno_g >= 0) {
+                        auto* fn = new IR::Function;
+                        fn->name = "__ftl_errno_loc";
+                        fn->ret_ty = IR::Ty::I64;
+                        fn->is_runtime = true;
+                        auto* b = fn->new_block();
+                        IR::Inst* ga = fn->new_inst(IR::Op::GlobalAddr, IR::Ty::I64);
+                        ga->imm = errno_g;
+                        ga->block = b;
+                        b->insts.push_back(ga);
+                        IR::Inst* ret = fn->new_inst(IR::Op::Ret, IR::Ty::None);
+                        ret->ops.push_back(ga);
+                        ret->block = b;
+                        b->insts.push_back(ret);
+                        mod.funcs.push_back(fn);
+                        mod.ftlc_exports_for_obj[s.name] = fn;
+                        continue;
+                    }
+                }
                 if (auto fit = ftlc_c_funcs.find(s.name); fit != ftlc_c_funcs.end()) {
                     Func* f = fit->second;
                     IR::Function* target_irf = nullptr;
@@ -3793,9 +3965,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                             break;
                         }
                     if (target_irf) {
-                        IR::Function* w = IR::host_wrapper(target_irf, attach, f, &mod);
-                        mod.funcs.push_back(w);
-                        mod.ftlc_exports_for_obj[s.name] = w;
+                        if (!opt.c_child_obj_path.empty() && f->runtime) {
+                            mod.ftlc_exports_for_obj[s.name] = target_irf;
+                        } else {
+                            IR::Function* w = IR::host_wrapper(target_irf, attach, f, &mod);
+                            mod.funcs.push_back(w);
+                            mod.ftlc_exports_for_obj[s.name] = w;
+                        }
                         continue;
                     }
                 }
@@ -4670,6 +4846,71 @@ int compile_main(Options& opt) {
             if (!u.fresh) quiet.push_back(u.shown.empty() ? u.path : u.shown);
         Ftl::diag_set_quiet_files(std::move(quiet));
     }
+#if defined(FTL_OS_MACOS) && defined(FTL_ARCH_A64)
+    if (!opt.compile_only && !opt.assembly && !opt.emit_ir && !opt.preprocess && !opt.shared_lib
+        && opt.pgo == Options::Pgo::None && !sanitize.checks && opt.facts.empty() && !opt.reactor
+        && !std::getenv("FTLC_NO_CONCURRENT_C")) {
+        usize n_c = 0, n_cxx = 0;
+        for (const Unit& u : units) (u.cxx ? n_cxx : n_c)++;
+        if (n_c > 0 && n_cxx > 0) {
+            Vec<Unit> cxx_units;
+            StringSet c_paths, drop_inputs;
+            cxx_units.reserve(n_cxx);
+            for (const Unit& u : units) {
+                if (u.cxx) cxx_units.push_back(u);
+                else {
+                    c_paths.insert(u.path);
+                    if (!u.shown.empty()) c_paths.insert(u.shown);
+                }
+            }
+            for (const char* in : opt.inputs)
+                if (!c_paths.contains(String(in)) && !c_paths.contains(canonical_path(in))) drop_inputs.insert(String(in));
+            int pfd[2];
+            if (::pipe(pfd) == 0) {
+                String cobj = Ftl::temp_root() + "/ftlc-cobj-" + std::to_string(getpid()) + ".o";
+                Vec<String> cargs;
+                cargs.push_back(main_argv[0]);
+                for (int ai = 1; ai < main_argc; ++ai) {
+                    StringView a = main_argv[ai];
+                    if (a == "-o" && ai + 1 < main_argc) { ++ai; continue; }
+                    if (a.starts_with("-o") && a.size() > 2) continue;
+                    if (a == "-l" && ai + 1 < main_argc) { ++ai; continue; }
+                    if (a.starts_with("-l") && a.size() > 2) continue;
+                    if (a == "-L" && ai + 1 < main_argc) { ++ai; continue; }
+                    if (a.starts_with("-L") && a.size() > 2) continue;
+                    if (a.starts_with("-std=c++") || a.starts_with("-std=gnu++")) continue;
+                    if (a == "--time") continue;
+                    if (drop_inputs.contains(String(a))) continue;
+                    cargs.push_back(String(a));
+                }
+                cargs.push_back("--internal-macho-obj");
+                cargs.push_back("--internal-rt-pipe=" + std::to_string(pfd[1]));
+                cargs.push_back("-o");
+                cargs.push_back(cobj);
+                Vec<char*> cargv;
+                cargv.reserve(cargs.size() + 1);
+                for (String& s : cargs) cargv.push_back(s.data());
+                cargv.push_back(nullptr);
+                pid_t pid = ::fork();
+                if (pid == 0) {
+                    ::close(pfd[0]);
+                    ::execvp(main_argv[0], cargv.data());
+                    ::_exit(127);
+                } else if (pid > 0) {
+                    ::close(pfd[1]);
+                    Options popt = opt;
+                    popt.c_child_pid = pid;
+                    popt.c_child_pipe_fd = pfd[0];
+                    popt.c_child_obj_path = cobj;
+                    int rc = compile(popt, &cxx_units, nullptr);
+                    if (rc != 77) return rc;
+                } else {
+                    ::close(pfd[0]), ::close(pfd[1]);
+                }
+            }
+        }
+    }
+#endif
     return compile(opt, &units, nullptr);
 }
 
