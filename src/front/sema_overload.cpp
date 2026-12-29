@@ -3875,6 +3875,23 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
             latest = false;
         }
     }
+    bool seen_own_init = false;
+    usize seen_own_synced = 0;
+    UnorderedMap<u64, SmallVec<const Func*, 2>> seen_own;
+    auto own_key = [](const Func* f) -> u64 {
+        return signature_digest(f->ty) ^ (u64(f->ns) * 0x9e3779b97f4a7c15ULL);
+    };
+    auto sync_seen_own = [&] {
+        if (!seen_own_init) {
+            seen_own_init = true;
+            if (seen && seen->kind == EntryKind::Func)
+                for (const Func* c = static_cast<const Func*>(seen->p); c; c = c->next_overload)
+                    if (c->own_entry) seen_own[own_key(c)].push_back(c);
+        }
+        for (; seen_own_synced < cands.size(); ++seen_own_synced)
+            if (const Func* c = cands[seen_own_synced]; c->own_entry)
+                seen_own[own_key(c)].push_back(c);
+    };
     for (auto [i, latest] : found) {
         const Entry* e = &table_[sym][i];
         u32 ns = e->ns;
@@ -3891,19 +3908,19 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
             continue;
         }
         if (e->kind == EntryKind::Func && !explicit_args) {
-            auto same = [&](const Func* c, const Func* f) {
-                return c->own_entry && c->ns == f->ns && same_signature(c->ty, f->ty) && c->param_cv == f->param_cv;
-            };
             auto hidden = [&](const Func* f) {
                 if (latest) return false;
-                if (any_of(cands, [&](const Func* c) { return same(c, f); })) return true;
-                if (seen && seen->kind == EntryKind::Func)
-                    for (const Func* c = static_cast<const Func*>(seen->p); c; c = c->next_overload)
-                        if (same(c, f)) return true;
+                sync_seen_own();
+                auto it = seen_own.find(own_key(f));
+                if (it == seen_own.end()) return false;
+                for (const Func* c : it->second)
+                    if (c->ns == f->ns && same_signature(c->ty, f->ty) && c->param_cv == f->param_cv) return true;
                 return false;
             };
-            for (Func* f = static_cast<Func*>(e->p); f; f = f->next_overload)
-                if (!hidden(f) && (f->runtime || (own(f->ns) && !adl_unit_hides(f, work)))) cands.push_back(f);
+            for (Func* f = static_cast<Func*>(e->p); f; f = f->next_overload) {
+                if (!f->runtime && !own(f->ns)) continue;
+                if (!hidden(f) && (f->runtime || !adl_unit_hides(f, work))) cands.push_back(f);
+            }
         } else if (e->kind == EntryKind::Template && !static_cast<TemplateDef*>(e->p)->is_class) {
             TemplateDef* first = static_cast<TemplateDef*>(e->p);
             if (!explicit_args)
