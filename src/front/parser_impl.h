@@ -3375,6 +3375,14 @@ class Parser : TokenCursor, ParseState, SoftState {
     UnorderedMap<const void*, Vec<Pair<u32, u32>>> tu_view_decls_;
     UnorderedMap<const void*, Vec<Pair<u32, u32>>> tu_view_enums_;
     u32 read_of_line(u32 line) const;
+    mutable usize unit_reads_tu_ = ~usize{0};
+    mutable u32 unit_reads_gen_ = 0;
+    mutable Vec<u32> unit_reads_stamp_;
+    mutable usize read_after_tu_ = ~usize{0};
+    mutable u32 read_after_gen_ = 0;
+    mutable Vec<u32> read_after_stamp_;
+    mutable Vec<u32> read_after_line_;
+    bool unit_reads_has(u32 read) const;
     bool reads_have(const Vec<u32>& reads, u32 read) const;
     bool unseen_exact(const void* p) const;
     bool view_hides(const void* p, bool enums = false, bool exact = false) const;

@@ -381,6 +381,16 @@ struct IncludeText {
         bool in_comment = false, defined = false;
         usize pos = 0, g_line = 0;
         for (usize i = 0; pos <= src.size(); ++i) {
+            if (!g.empty() && d > 0 && !in_comment && (!branch || defined) && (!close_line || branch)) {
+                usize hit = src.find_first_of("#/", pos);
+                if (hit == StringView::npos) {
+                    pos = src.size() + 1;
+                    break;
+                }
+                usize ls = src.rfind('\n', hit);
+                usize next_pos = ls == StringView::npos ? 0 : ls + 1;
+                if (next_pos > pos) pos = next_pos;
+            }
             usize e = src.find('\n', pos);
             if (e == StringView::npos) e = src.size();
             StringView ln = src.substr(pos, e - pos);
@@ -419,6 +429,7 @@ struct IncludeText {
                 continue;
             }
             if (g.empty()) {
+                if (branch && prefix_depth == 0 && dir.starts_with("pragma") && word(dir, 6) == "once") return "";
                 if (branch && (prefix_depth > 0 || !dir.starts_with("ifndef"))) {
                     if (ln.ends_with('\\')) return "";
                     if (dir.starts_with("if")) ++prefix_depth;
@@ -431,7 +442,7 @@ struct IncludeText {
                 g = String(word(dir, 6));
                 if (g.empty() || !has_next) return "";
                 if (branch) {
-                    *open_line = pos;
+                    if (open_line) *open_line = pos;
                     g_line = i;
                     d = 1;
                     continue;
@@ -439,7 +450,7 @@ struct IncludeText {
                 usize ne = src.find('\n', pos);
                 StringView def = directive_of(src.substr(pos, ne == StringView::npos ? StringView::npos : ne - pos));
                 if (!def.starts_with("define") || word(def, 6) != g) return "";
-                *open_line = i;
+                if (open_line) *open_line = i;
                 d = 1;
                 continue;
             }
@@ -455,7 +466,7 @@ struct IncludeText {
             }
             if (dir.starts_with("if")) ++d;
             else if (dir.starts_with("endif") && --d == 0) {
-                if (!branch) *close_line = i;
+                if (!branch && close_line) *close_line = i;
             } else if (!branch && d == 1 && (dir.starts_with("else") || dir.starts_with("elif"))) return "";
         }
         if (d != 0) return "";
@@ -642,7 +653,7 @@ struct IncludePlan : Ftl::ProgramFiles {
                              : p->late_files[f - n].first;
         for (u32 k = f < p->head_lines.size() ? p->head_lines[f] : 0; k > 0; --k) t.remove_prefix(t.find('\n') + 1);
         usize a = 0, b = 0;
-        String g = IncludeText::guard_of(t, &a, &b);
+        String g = IncludeText::guard_of(t, nullptr, nullptr);
         *plain = !g.empty();
         if (*plain) return g;
         g = IncludeText::guard_of(t, &a, &b, true);

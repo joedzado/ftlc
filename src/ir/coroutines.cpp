@@ -561,12 +561,14 @@ bool split_coroutines(Module& m, int level) {
     Vec<Vec<Function*>> callees(m.funcs.size());
     FuncPositions pos;
     UnorderedMap<const Function*, Vec<Function*>> callers;
+    for_each_function(m, m.funcs, [&](Function& f, usize k) {
+        if (!(f.lowered_scan & scan_taken))
+            for (const Inst* i : insts_of(f))
+                if (i->op == Op::Call && i->callee) callees[k].push_back(i->callee);
+    });
     for (usize k = 0; k < m.funcs.size(); ++k) {
         Function* f = m.funcs[k];
         if (level > 0) pos.emplace(f, u32(k));
-        if (!(f->lowered_scan & scan_taken))
-            for (const Inst* i : insts_of(*f))
-                if (i->op == Op::Call && i->callee) callees[k].push_back(i->callee);
         for (const Function* g : f->lowered_scan & scan_taken ? f->lowered_callees : callees[k])
             if (g) callers[g].push_back(f);
     }

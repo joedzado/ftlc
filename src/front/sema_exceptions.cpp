@@ -664,16 +664,23 @@ void Parser::finish_exceptions() {
     for (Func* f : asm_calls_out_) f->may_throw |= !f->is_noexcept;
     Vec<Pair<Func*, Vec<Func*>>> graph;
     Vec<Pair<u32, Vec<TryCalls>>> tries;
-    auto collect = [&](u32 i, const ThrowFilter& filter) {
-        Vec<TryCalls> t;
-        collect_calls(graph[i].first->body, graph[i].second, filter, has_coro_ ? nullptr : &t);
-        if (!t.empty()) tries.push_back({i, std::move(t)});
+    auto collect_all = [&](const ThrowFilter& filter) {
+        Vec<Vec<TryCalls>> per_tries(graph.size());
+        Vec<Vec<Expr*>> per_rewritten(filter.rewritten ? graph.size() : 0);
+        Ftl::parallel_for(Ftl::iota_order(graph.size()), graph.size() * 2000, [&](u32 i) {
+            ThrowFilter local_tf = filter;
+            if (filter.rewritten) local_tf.rewritten = &per_rewritten[i];
+            collect_calls(graph[i].first->body, graph[i].second, local_tf, has_coro_ ? nullptr : &per_tries[i]);
+        });
+        for (u32 i = 0; i < graph.size(); ++i) {
+            if (!per_tries[i].empty()) tries.push_back({i, std::move(per_tries[i])});
+            if (filter.rewritten && !per_rewritten[i].empty())
+                filter.rewritten->insert(filter.rewritten->end(), per_rewritten[i].begin(), per_rewritten[i].end());
+        }
     };
     for (Func* f : prog_.funcs)
-        if (f->body && !f->may_throw) {
-            graph.push_back({f, {}});
-            collect(u32(graph.size() - 1), tf);
-        }
+        if (f->body && !f->may_throw) graph.push_back({f, {}});
+    collect_all(tf);
     UnorderedMap<Func*, Vec<u32>> callers;
     auto add_callers = [&](u32 i) {
         for (Func* c : graph[i].second)
@@ -699,11 +706,9 @@ void Parser::finish_exceptions() {
             prog_.has_handlers = true;
             callers.clear();
             tries.clear();
-            for (u32 i = 0; i < graph.size(); ++i) {
-                graph[i].second.clear();
-                collect(i, ThrowFilter{});
-                add_callers(i);
-            }
+            for (auto& [_, calls] : graph) calls.clear();
+            collect_all(ThrowFilter{});
+            for (u32 i = 0; i < graph.size(); ++i) add_callers(i);
         }
     }
     auto spread = [&](bool Func::*flag, auto seed, auto stop) {

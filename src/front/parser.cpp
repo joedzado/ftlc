@@ -1536,6 +1536,19 @@ u32 Parser::read_of_line(u32 line) const {
     return it == lr.begin() ? 0 : std::prev(it)->second;
 }
 
+bool Parser::unit_reads_has(u32 read) const {
+    if (read >= diag_foreign_base) [[unlikely]]
+        return reads_have((*parse_setup.unit_reads)[tu_count_], read);
+    if (unit_reads_tu_ != tu_count_) [[unlikely]] {
+        unit_reads_tu_ = tu_count_;
+        if (++unit_reads_gen_ == 0) unit_reads_stamp_.assign(unit_reads_stamp_.size(), 0), unit_reads_gen_ = 1;
+        const Vec<u32>& reads = (*parse_setup.unit_reads)[tu_count_];
+        if (!reads.empty() && reads.back() >= unit_reads_stamp_.size()) unit_reads_stamp_.resize(reads.back() + 1, 0);
+        for (u32 r : reads) unit_reads_stamp_[r] = unit_reads_gen_;
+    }
+    return read < unit_reads_stamp_.size() && unit_reads_stamp_[read] == unit_reads_gen_;
+}
+
 bool Parser::reads_have(const Vec<u32>& reads, u32 read) const {
     if (read < diag_foreign_base) [[likely]]
         return std::ranges::binary_search(reads, read);
@@ -1551,18 +1564,27 @@ bool Parser::reads_have(const Vec<u32>& reads, u32 read) const {
 
 bool Parser::read_reached(u32 read, bool exact) const {
     if (!parse_setup.read_after || read >= diag_foreign_base || tu_count_ >= parse_setup.read_after->size()) return true;
-    const Vec<u32>& reads = (*parse_setup.exact_reads)[tu_count_];
-    const Vec<u32>& after = (*parse_setup.read_after)[tu_count_];
-    auto it = std::ranges::lower_bound(reads, read);
-    bool here = it != reads.end() && *it == read;
+    if (read_after_tu_ != tu_count_) [[unlikely]] {
+        read_after_tu_ = tu_count_;
+        if (++read_after_gen_ == 0) read_after_stamp_.assign(read_after_stamp_.size(), 0), read_after_gen_ = 1;
+        const Vec<u32>& reads = (*parse_setup.exact_reads)[tu_count_];
+        const Vec<u32>& after = (*parse_setup.read_after)[tu_count_];
+        if (!reads.empty() && reads.back() >= read_after_stamp_.size()) {
+            read_after_stamp_.resize(reads.back() + 1, 0);
+            read_after_line_.resize(reads.back() + 1, 0);
+        }
+        for (usize i = 0; i < reads.size(); ++i)
+            read_after_stamp_[reads[i]] = read_after_gen_, read_after_line_[reads[i]] = after[i];
+    }
+    bool here = read < read_after_stamp_.size() && read_after_stamp_[read] == read_after_gen_;
     if (!here && exact) return false;
-    u32 line = here ? after[usize(it - reads.begin())] : 0;
+    u32 line = here ? read_after_line_[read] : 0;
     if (!line) return true;
     view_late_ = true;
     if (read_line_unit_ != tu_count_) {
         read_line_unit_ = tu_count_;
         read_line_at_.clear();
-        for (u32 l : after)
+        for (u32 l : (*parse_setup.read_after)[tu_count_])
             if (l) read_line_at_[l] = 0;
         for (usize i = tu_start_; i < prog_end_ && toks_[i].kind != Tok::Eof; ++i) {
             if (toks_[i].kind == Tok::Ident && toks_[i].sym == sym_tu_end_) break;
@@ -1616,9 +1638,9 @@ bool Parser::view_hides(const void* p, bool enums, bool exact) const {
     const auto& views = enums ? tu_view_enums_ : tu_view_decls_;
     auto it = views.find(p);
     if (it == views.end()) return false;
-    const Vec<u32>& reads = (*parse_setup.unit_reads)[tu_count_];
+    if (!it->second.empty() && it->second.back().first == tu_count_) return false;
     for (usize i = it->second.size(); i--;)
-        if (auto [unit, read] = it->second[i]; unit == tu_count_ || (read && reads_have(reads, read) && read_reached(read, exact)))
+        if (auto [unit, read] = it->second[i]; unit == tu_count_ || (read && unit_reads_has(read) && read_reached(read, exact)))
             return false;
     return true;
 }
@@ -1631,7 +1653,7 @@ bool Parser::fn_name_hidden(u32 sym, const Entry& x) const {
     if (td && td->is_class) return false;
     if (sym < fn_places_.size())
         if (const FnPlace& p = fn_places_[sym]; p.unit && p.unit != ~0u)
-            return p.unit != tu_count_ + 1 && p.read != ~0u && !(p.read && reads_have((*parse_setup.unit_reads)[tu_count_], p.read));
+            return p.unit != tu_count_ + 1 && p.read != ~0u && !(p.read && unit_reads_has(p.read));
     for (Func* f = td ? td->plain : static_cast<Func*>(x.p); f; f = f->next_overload)
         if (!f->view_kept || !const_cast<Parser*>(this)->fn_view_hides(f)) return false;
     for (const TemplateDef* t = td; t; t = t->next)
