@@ -663,7 +663,7 @@ void Parser::finish_exceptions() {
         if (!t.empty()) tries.push_back({i, std::move(t)});
     };
     for (Func* f : prog_.funcs)
-        if (f->body && !f->may_throw) {
+        if (f->body && !f->may_throw && f->constexpr_kind != 3) {
             graph.push_back({f, {}});
             collect(u32(graph.size() - 1), tf);
         }
