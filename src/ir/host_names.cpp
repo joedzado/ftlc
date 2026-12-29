@@ -6,7 +6,7 @@
 
 namespace Ftl::IR {
 
-static Function* host_wrapper(Function* f) {
+Function* host_wrapper(Function* f) {
     Function* w = arena().make<Function>();
     w->name = "__ftl_export." + f->name;
     w->params = f->params, w->ret_ty = f->ret_ty, w->ret_bool = f->ret_bool;

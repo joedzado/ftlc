@@ -287,6 +287,7 @@ struct LowerShared {
     };
     Vec<NodeInfo> node{};
     Vec<Func*> created{};
+    Vec<Pair<Inst*, Func*>> cb_insts{};
     std::deque<LoweredRefs> ref_store{};
     UnorderedMap<Function*, Vec<Pair<Inst*, String>>> ub_sites{};
     Atomic<TaskQueue*> helpers{nullptr};
@@ -470,6 +471,27 @@ class Lowerer {
 #if !defined(FTL_OS_LINUX)
         lower_host_names(prog, mod,
                          [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
+#endif
+#if defined(FTL_OS_MACOS)
+        if (!sh.cb_insts.empty()) {
+            UnorderedMap<Func*, i32> cb_slot;
+            for (auto [inst, cb] : sh.cb_insts) {
+                auto [it, fresh] = cb_slot.try_emplace(cb, i32(mod.globals.size()));
+                if (fresh) {
+                    Global& gl = mod.globals.emplace_back();
+                    gl.name = "__ftl_cb." + std::to_string(it->second);
+                    gl.data.assign(8, 0);
+                    gl.size = 8;
+                    gl.align = 8;
+                    gl.zero = false;
+                    gl.readonly = false;
+                    Function* w = host_wrapper(LowerShared::node_of(cb).irf);
+                    mod.funcs.push_back(w);
+                    mod.host_cb_slots.push_back({it->second, w});
+                }
+                inst->imm = it->second;
+            }
+        }
 #endif
         if (prog.large_strings) [[unlikely]]
             for (usize k = 0; k < mod.strings.size(); ++k)
@@ -698,7 +720,30 @@ class Lowerer {
     Vec<Pair<Inst*, String>> ub_sites_;
     SrcLoc ub_stmt_loc_{};
     bool ub_ = false;
+    bool in_host_va_call_ = false;
     bool dbg_ = false;
+    Func* const_func_ptr(const Expr* e) const {
+        if constexpr (!target_os_macos) return nullptr;
+        while (e && e->kind == ExprKind::Cast) e = e->a;
+        if (!e || e->kind != ExprKind::Int || !e->ty || e->ty->kind != TypeKind::Ptr || !e->ty->base
+            || e->ty->base->kind != TypeKind::Func)
+            return nullptr;
+        i64 k = e->ival - prog_.first_fn_id;
+        if (k < 0 || usize(k) >= prog_.fn_by_id.size()) return nullptr;
+        Func* cb = prog_.fn_by_id[usize(k)];
+        return cb && cb->body ? cb : nullptr;
+    }
+    Inst* host_cb_addr(Func* cb) {
+        func_of(cb);
+        Inst* p = emit(Op::GlobalAddr, Ty::I64);
+        {
+            std::unique_lock<Mutex> lk(sh_.mu);
+            sh_.cb_insts.push_back({p, cb});
+        }
+        Inst* v = emit(Op::Load, Ty::I64, {p});
+        v->mem = Ty::I64;
+        return v;
+    }
     bool dbg_body_ = false;
     u32 dbg_line_ = 0;
     Vec<Pair<i32, u32>> dbg_marks_;
@@ -3151,6 +3196,8 @@ class Lowerer {
                 return v;
             }
             case ExprKind::Cast: {
+                if (in_host_va_call_)
+                    if (Func* cb = const_func_ptr(e->a)) return host_cb_addr(cb);
                 Inst* v = value(e->a);
                 if (e->ty->kind == TypeKind::Void) return v;
                 if (ub_ && e->a->ty->is_float() && e->ty->is_integer() && san(SanFloatCast)) [[unlikely]]
@@ -3267,9 +3314,21 @@ class Lowerer {
                         for (usize i = args.size(); i-- > first;) early[i] = value(args[i]);
                     }
                 }
+                bool host_call = target_os_macos && !e->fn->body;
                 for (usize ai = 0; ai < args.size(); ++ai) {
                     Expr* a = args[ai];
-                    Inst* v = early.empty() ? value(a) : early[ai];
+                    Inst* v = nullptr;
+                    if (host_call && early.empty()) {
+                        if (Func* cb = const_func_ptr(a)) {
+                            v = host_cb_addr(cb);
+                        } else if (e->fn->ty->variadic && ai + 1 == args.size()) {
+                            bool prev_va = in_host_va_call_;
+                            in_host_va_call_ = true;
+                            v = value(a);
+                            in_host_va_call_ = prev_va;
+                        }
+                    }
+                    if (!v) v = early.empty() ? value(a) : early[ai];
                     if (atomic_word_struct(a->ty) && a->kind != ExprKind::Call) v = atomic_struct_copy(a->ty, v);
                     usize k = c->ops.size();
                     if (k == 0 && checked && callee->reg_ret && !fresh_temporary(a)) {
