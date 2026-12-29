@@ -54,7 +54,7 @@ class Executable final : public IR::FunctionSink {
     void begin(IR::Module& m) override;
     void take(IR::Function& f) override;
     bool memo(IR::Function& f, int level) override;
-#if defined(FTL_ARCH_X64)
+#if defined(FTL_ARCH_X64) || defined(FTL_ARCH_A64)
     bool take_copy(IR::Function& dup, const IR::Function& rep) override;
     bool same_code(const IR::Function& a, const IR::Function& b) override;
 #endif

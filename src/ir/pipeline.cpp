@@ -338,13 +338,13 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         GATED(loops, hoist_loop_invariants(m, f, false, &renumber));
         checked_dominance(f, "licm");
         if (GATED(loops, retire_narrow_counters(f))) eliminate_dead_code(f);
-        if (renumber) local_value_numbering(m, f);
+        if (renumber && !m.optimize_size) local_value_numbering(m, f);
         GATED(loops, promote_loop_loads(f));
-        if (phi_join_reloads(f, loops)) local_value_numbering(m, f);
+        if (phi_join_reloads(f, loops) && !m.optimize_size) local_value_numbering(m, f);
         if (forward_stores_through_joins(f) && widen_sign_extensions(f)) eliminate_dead_code(f);
-        simplify_rounds(f, 4, false);
+        simplify_rounds(f, m.optimize_size ? 2 : 4, false);
         if (GATED(loops, fold_loop_bound_compares(f))) clean();
-        if (GATED(loops, unswitch_loops(f))) {
+        if (!m.optimize_size && GATED(loops, unswitch_loops(f))) {
             checked_dominance(f, "unswitch");
             simplify(f);
             eliminate_dead_code(f);
@@ -362,7 +362,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (fold_branch_conditions(f)) {
             clean();
             if (fold_branch_conditions(f, true)) clean();
-            if (f.blocks.size() <= 48) local_value_numbering(m, f), eliminate_dead_code(f);
+            if (!m.optimize_size && f.blocks.size() <= 48) local_value_numbering(m, f), eliminate_dead_code(f);
         }
         bool exc_folded = fold_exception_flag(m, f);
         if (exc_folded) simplify_cfg(f), eliminate_dead_code(f);
@@ -372,7 +372,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             bool back_edge = false;
             for (Block* b : f.blocks)
                 for (Block* s : b->succs) back_edge |= s->rpo <= b->rpo;
-            if (!back_edge) local_value_numbering(m, f), eliminate_dead_code(f);
+            if (!back_edge && !m.optimize_size) local_value_numbering(m, f), eliminate_dead_code(f);
         }
         if (exc_folded) forward_stores_through_joins(f);
         if (level >= 3 && GATED(loops, thread_state_machines(f))) {
@@ -398,7 +398,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         if (search_sorted_tables(m, f)) clean();
         if (scan_sorted_tables(m, f)) clean();
-        if (GATED(loops, unroll_and_jam(m, f))) {
+        if (!m.optimize_size && GATED(loops, unroll_and_jam(m, f))) {
             checked_dominance(f, "jam");
             local_value_numbering(m, f);
             simplify(f);
@@ -406,7 +406,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         if (!loops) compute_rpo(f);
         if (GATED(loops, promote_loop_memory(m, f, true))) simplify_cfg(f), eliminate_dead_code(f);
-        if (target_unrolls_nests
+        if (!m.optimize_size && target_unrolls_nests
             && GATED(loops, (collapse_nests(f), unroll_nested_constant_loops(f)))) {
             simplify(f);
             fold_constant_branches(f);
@@ -428,7 +428,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (target_has_vec128_int && Facts::on) [[unlikely]] Facts::loops_seen(f);
         const bool small = m.optimize_size || (f.attrs & FnAttr::Cold);
         u64 isa = isa_of(m.isa, f);
-        if (target_vector_bits
+        if (!m.optimize_size && target_vector_bits
             && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), small, &m))) {
             simplify(f);
             fold_constant_branches(f);
@@ -475,7 +475,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (full && GATED(has_equality_chain(f), merge_equality_chains(f)))
                 simplify_cfg(f), eliminate_dead_code(f);
         }
-        if (GATED(loops, promote_loop_memory(m, f))) {
+        if (!m.optimize_size && GATED(loops, promote_loop_memory(m, f))) {
             simplify_cfg(f);
             local_value_numbering(m, f);
             eliminate_dead_code(f);
@@ -493,14 +493,15 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         GATED(loops, reassociate_loop_chains(f));
         reassociate_by_height(f);
-        if (target_has_vec128_int && slp_vectorize(m, f)) {
+        if (!m.optimize_size && target_has_vec128_int && slp_vectorize(m, f)) {
             if (target_has_neon) local_value_numbering(m, f);
             eliminate_dead_code(f), checked_dominance(f, "slp");
         }
         bool floats = has_floats(f);
-        if (target_has_vec128_int && GATED(floats, slp_vectorize_f32x4(m, f)))
+        if (!m.optimize_size && target_has_vec128_int && GATED(floats, slp_vectorize_f32x4(m, f)))
             eliminate_dead_code(f), checked_dominance(f, "slp f32x4");
-        if (target_has_vec128_int && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
+        if (!m.optimize_size && target_has_vec128_int && slp_vectorize_int(m, f))
+            eliminate_dead_code(f), checked_dominance(f, "slp int");
         if constexpr (target_has_neon)
             if (neon_shift_immediates(m, f)) eliminate_dead_code(f);
         if (split_combined_stores(f)) eliminate_dead_code(f);
@@ -534,7 +535,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             && GATED(floats, if_convert(f, vectors_free(m, f), true)))
             simplify_cfg(f), simplify(f), eliminate_dead_code(f);
         if (form_value_tables(m, f)) simplify(f), eliminate_dead_code(f);
-        if (duplicate_small_joins(f)) fold_constant_branches(f);
+        if (!m.optimize_size && duplicate_small_joins(f)) fold_constant_branches(f);
         merge_select_diamonds(f);
         branch_loaded_steps(f);
         branch_recurrent_selects(f);

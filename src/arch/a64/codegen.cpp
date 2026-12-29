@@ -5202,6 +5202,24 @@ void Executable::take(IR::Function& f) {
     generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
 }
 
+bool Executable::take_copy(IR::Function& dup, const IR::Function& rep) {
+    const auto* r = static_cast<const FuncCode*>(rep.code);
+    if (!r) return false;
+    auto* c = new FuncCode;
+    c->a = r->a, c->data = r->data, c->calls = r->calls, c->code_words = r->code_words;
+    dup.code = c;
+    return true;
+}
+
+bool Executable::same_code(const IR::Function& a, const IR::Function& b) {
+    const FuncCode &x = *static_cast<const FuncCode*>(a.code), &y = *static_cast<const FuncCode*>(b.code);
+    auto df = [](const DataFix& d) { return std::tuple(d.at, d.index, d.addend, d.is_string, d.kind); };
+    auto cf = [](const CallFix& c) { return std::tuple(c.at, c.target); };
+    return x.a.code == y.a.code && x.code_words == y.code_words
+        && std::ranges::equal(x.data, y.data, {}, df, df)
+        && std::ranges::equal(x.calls, y.calls, {}, cf, cf);
+}
+
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
     return {u32(static_cast<const FuncCode*>(f.code)->a.pos()), 0, 0};
 }
