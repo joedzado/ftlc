@@ -640,20 +640,22 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Vec<Block*> headers;
         Vec<Vec<Block*>> bodies;
         find_loops(headers, bodies);
+        refresh_uses();
         bool any = false;
         Vec<u8> in(f_.blocks.size(), 0);
         for (usize k = 0; k < headers.size(); ++k) {
-            refresh_uses();
             for (Block* x : bodies[k]) in[x->id] = 1;
             if (std::ranges::all_of(bodies[k], [&](const Block* x) { return x->loop_depth == headers[k]->loop_depth; })
                 && walk_loop_pointers(headers[k], bodies[k], in)) {
-                eliminate_dead_code(f_);
-                uses_fresh_ = false;
                 any = true;
             }
             for (Block* x : bodies[k]) in[x->id] = 0;
         }
-        if (any) f_.cross_valid = false;
+        if (any) {
+            eliminate_dead_code(f_);
+            uses_fresh_ = false;
+            f_.cross_valid = false;
+        }
     }
     bool walk_loop_pointers(Block* h, const Vec<Block*>& body, const Vec<u8>& in) {
         if (h->preds.size() != 2 || h->insts[0]->op != Op::Phi) return false;
