@@ -233,6 +233,10 @@ struct Options {
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
     Vec<String> dylibs;
+    Vec<String> frameworks;
+    Vec<String> framework_dirs;
+    Vec<String> rpaths;
+    String sysroot;
     Vec<String> exports;
     Vec<Pair<usize, String>> libs;
     String dep_file, dep_target;
@@ -850,7 +854,8 @@ bool takes_value(StringView a) {
         || a == "-isystem" || a == "-iquote" || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
         || a == "--color" || a == "--colour" || a == "-Xlinker" || a == "-Xassembler" || a == "--param"
         || a == "--pgo-train" || a == "--embed-directory"
-        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot"));
+        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot" || a == "-framework" || a == "-F"
+                                   || a == "-iframework" || a == "-rpath"));
 }
 
 int asm_extension(StringView path) {
@@ -959,7 +964,19 @@ Options parse_args(int argc, char** argv) {
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
                 option_error("'-arch %s': this ftlc builds arm64 programs only", argv[i]);
-        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
+        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) {
+            o.sysroot = argv[++i];
+        } else if (Ftl::target_os_macos && a.starts_with("--sysroot=")) {
+            o.sysroot = a.substr(10);
+        } else if (Ftl::target_os_macos && a == "-framework" && i + 1 < argc) {
+            o.frameworks.push_back(argv[++i]);
+        } else if (Ftl::target_os_macos && a == "-rpath" && i + 1 < argc) {
+            o.rpaths.push_back(argv[++i]);
+        } else if (Ftl::target_os_macos && (a == "-F" || a == "-iframework") && i + 1 < argc) {
+            o.framework_dirs.push_back(argv[++i]);
+        } else if (Ftl::target_os_macos && a.starts_with("-F") && a.size() > 2) {
+            o.framework_dirs.push_back(a.substr(2));
+        }
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
             if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
@@ -995,6 +1012,16 @@ Options parse_args(int argc, char** argv) {
                 if (e == v && e < a.size() && (flag == "-l" || flag == "-L" || flag == "-z")) v = e + 1, e = min(a.find(',', v), a.size());
                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
+                if (Ftl::target_os_macos && flag == "-rpath" && e < a.size()) {
+                    usize rv = e + 1;
+                    e = min(a.find(',', rv), a.size());
+                    if (e > rv) o.rpaths.push_back(a.substr(rv, e - rv));
+                }
+                if (Ftl::target_os_macos && flag == "-framework" && e < a.size()) {
+                    usize fv = e + 1;
+                    e = min(a.find(',', fv), a.size());
+                    if (e > fv) o.frameworks.push_back(a.substr(fv, e - fv));
+                }
             }
             if (!Ftl::target_os_unix) {
                 if (a[2] == 'l') wasm_link_options(o, a, link_warnings);
@@ -3441,24 +3468,44 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
+    lo.has_dylibs = !opt.dylibs.empty();
+#if defined(FTL_OS_MACOS)
+    Vec<Pair<const Ftl::Var*, Ftl::Func*>> undefined_vars;
+    if (lo.link && !opt.dylibs.empty()) lo.undefined_vars = &undefined_vars;
+#endif
     static const Program* linked = nullptr;
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     IR::Module mod = IR::lower(prog, lo);
 #if defined(FTL_OS_MACOS)
-    if (!opt.dylibs.empty() && !undefined_uses.empty()) {
-        Ftl::Macos::DylibExports dylib_exports;
+    mod.rpaths = opt.rpaths;
+    if (!opt.dylibs.empty() && (!undefined_uses.empty() || !undefined_vars.empty())) {
+        StringSet needed;
+        for (const IR::UndefinedUse& u : undefined_uses) needed.insert(u.irf->name);
+        for (auto [v, _] : undefined_vars) needed.insert(String(interner().name(v->name)));
+        Ftl::Macos::DylibSet dylibs;
+        dylibs.sdk_root = opt.sysroot;
         for (const String& dp : opt.dylibs) {
             String err;
-            if (!dylib_exports.load(dp, err)) Ftl::fatal("%s", err.c_str());
+            if (!dylibs.add(dp, err)) Ftl::fatal("%s", err.c_str());
         }
         erase_if(undefined_uses, [&](const IR::UndefinedUse& u) {
-            auto it = dylib_exports.sym_to_lib.find(u.irf->name);
-            if (it == dylib_exports.sym_to_lib.end()) return false;
-            mod.host_imports[u.irf] = {it->second, u.irf->name};
+            const Ftl::Macos::DylibId* id = dylibs.lookup(u.irf->name, needed);
+            if (!id) return false;
+            mod.host_imports[u.irf] = {id->name, u.irf->name};
+            mod.dylib_versions[id->name] = {id->current_ver, id->compat_ver};
+            return true;
+        });
+        erase_if(undefined_vars, [&](const Pair<const Ftl::Var*, Ftl::Func*>& uv) {
+            StringView vname = interner().name(uv.first->name);
+            const Ftl::Macos::DylibId* id = dylibs.lookup(vname, needed);
+            if (!id) return false;
+            mod.host_var_imports[uv.first->id] = {id->name, String(vname)};
+            mod.dylib_versions[id->name] = {id->current_ver, id->compat_ver};
             return true;
         });
     }
+    if (!undefined_vars.empty()) IR::report_undefined_vars_list(undefined_vars);
 #endif
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
@@ -4147,14 +4194,57 @@ int compile_main(Options& opt) {
     Vec<String> search_dirs = opt.lib_dirs;
     usize explicit_dirs = search_dirs.size();
     if constexpr (Ftl::target_os_macos) {
+        if (opt.sysroot.empty()) {
+            if (const char* sdk = std::getenv("SDKROOT"); sdk && *sdk && file_exists(String(sdk) + "/usr/lib/libSystem.B.tbd"))
+                opt.sysroot = sdk;
+            else {
+                for (const char* cand : {
+                         "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                         "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                     })
+                    if (file_exists(String(cand) + "/usr/lib/libSystem.B.tbd")) {
+                        opt.sysroot = cand;
+                        break;
+                    }
+            }
+        }
         auto add_dir = [&](const String& d) {
             if (!d.empty() && !contains(search_dirs, d)) search_dirs.push_back(d);
         };
         add_dir("/opt/homebrew/lib");
         add_dir("/usr/local/lib");
-        if (const char* sdk = std::getenv("SDKROOT"); sdk && *sdk) add_dir(String(sdk) + "/usr/lib");
-        add_dir("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib");
-        add_dir("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib");
+        if (!opt.sysroot.empty()) add_dir(opt.sysroot + "/usr/lib");
+        if (!opt.frameworks.empty() && !opt.assembly) {
+            Vec<String> fw_dirs = opt.framework_dirs;
+            auto add_fw_dir = [&](const String& d) {
+                if (!d.empty() && !contains(fw_dirs, d)) fw_dirs.push_back(d);
+            };
+            add_fw_dir("/Library/Frameworks");
+            if (!opt.sysroot.empty()) add_fw_dir(opt.sysroot + "/System/Library/Frameworks");
+            add_fw_dir("/System/Library/Frameworks");
+            for (const String& fw : opt.frameworks) {
+                bool found = false;
+                for (const String& fd : fw_dirs) {
+                    String base = fd + "/" + fw + ".framework/";
+                    for (const String& cand : {
+                             base + fw + ".tbd",
+                             base + "Versions/Current/" + fw + ".tbd",
+                             base + fw,
+                             base + "Versions/Current/" + fw,
+                         }) {
+                        if (file_exists(cand)) {
+                            add_dylib(cand);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+                if (!found)
+                    Ftl::fatal("-framework %s: framework not found (searched -F dirs, /Library/Frameworks, and macOS SDK)",
+                               fw.c_str());
+            }
+        }
     }
     Vec<Vec<Unit>> lib_units(opt.libs.size());
     Vec<String> lib_paths(opt.libs.size());
@@ -4209,6 +4299,12 @@ int compile_main(Options& opt) {
                 name.c_str()
             );
         libs_linked |= !lib_units[l].empty();
+    }
+    if constexpr (Ftl::target_os_macos) {
+        if (!opt.assembly && !opt.sysroot.empty()) {
+            String sys_tbd = opt.sysroot + "/usr/lib/libSystem.B.tbd";
+            if (file_exists(sys_tbd)) add_dylib(sys_tbd);
+        }
     }
     if (non_dylib_inputs == 1 && !is_object_path(opt.input) && !libs_linked
         && input_lang(opt, opt.input) < Options::Lang::Asm)

@@ -897,6 +897,9 @@ struct Module {
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
     Vec<Pair<i32, Function*>> host_cb_slots;
+    UnorderedMap<i32, Pair<String, String>> host_var_imports;
+    UnorderedMap<String, Pair<u32, u32>> dylib_versions;
+    Vec<String> rpaths;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

@@ -169,6 +169,19 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         for (const auto& r : m.globals[take_back(work)].relocs)
             if (r.global_index >= 0 || r.string_index >= 0)
                 live(r.global_index < 0, r.global_index < 0 ? r.string_index : r.global_index);
+    usize n_func_imports = imports.size();
+    UnorderedMap<usize, usize> var_import_slot;
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        if (!glob_live[i]) continue;
+        auto it = m.host_var_imports.find(i32(i));
+        if (it == m.host_var_imports.end()) continue;
+        StringView library = it->second.first == "env" ? libraries[0] : StringView(it->second.first);
+        auto at = find(libraries, library);
+        usize ord = usize(at - libraries.begin()) + 1;
+        if (at == libraries.end()) libraries.push_back(library);
+        var_import_slot[i] = imports.size();
+        imports.push_back({"_" + it->second.second, ord});
+    }
 
     enum : u8 { Text, Const, Data };
     Vec<u8> place(m.globals.size(), Data);
@@ -181,13 +194,15 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     auto put_globals = [&](Bytes& to, u8 where) {
         for (usize i = 0; i < m.globals.size(); ++i) {
             const auto& g = m.globals[i];
-            if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb || place[i] != where) continue;
+            if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb || place[i] != where
+                || var_import_slot.contains(i))
+                continue;
             to.align(g.align);
             glob_addr[i] = to.put(g.data.data(), g.data.size());
         }
     };
     u64 stubs = (text_addr + img.code_size + 15) & ~u64{15};
-    Bytes ro{stubs + imports.size() * stub_size};
+    Bytes ro{stubs + n_func_imports * stub_size};
     UnorderedMap<StringView, u64> pooled;
     for (usize i = 0; i < m.strings.size(); ++i) {
         if (!str_live[i]) continue;
@@ -199,6 +214,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     Bytes con{round_page(ro.end())};
     u64 got = con.addr;
     con.data.resize(imports.size() * 8, 0);
+    for (auto [gi, slot_idx] : var_import_slot) glob_addr[gi] = got + 8 * slot_idx;
     put_globals(con, Const);
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
@@ -232,7 +248,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (bool big : {false, true})
         for (usize i = 0; i < m.globals.size(); ++i) {
             const auto& g = m.globals[i];
-            if (!g.zero || g.tls || !glob_live[i] || (g.size >= (1u << 20)) != big) continue;
+            if (!g.zero || g.tls || !glob_live[i] || var_import_slot.contains(i) || (g.size >= (1u << 20)) != big)
+                continue;
             bss = (bss + g.align - 1) / g.align * g.align;
             glob_addr[i] = bss;
             bss += g.size;
@@ -355,7 +372,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     };
     put_at(text_off, img.code, img.code_size);
     file.append(off_of(stubs) - file.size(), '\0');
-    for (usize k = 0; k < imports.size(); ++k) {
+    for (usize k = 0; k < n_func_imports; ++k) {
         u64 slot = got + 8 * k;
         u32 w[3] = {0x90000010, 0xF9400210 | u32((slot & 0xFFF) >> 3) << 10, 0xD61F0200};
         adrp(reinterpret_cast<u8*>(w), stubs + k * stub_size, slot);
@@ -385,7 +402,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     if (img.debug || img.symbols)
         for (usize i = 0; i < m.globals.size(); ++i) {
             const Global& g = m.globals[i];
-            if (!glob_live[i] || g.tls || g.name.empty() || g.name[0] == '.') continue;
+            if (!glob_live[i] || g.tls || var_import_slot.contains(i) || g.name.empty() || g.name[0] == '.') continue;
             local(
                 g.name,
                 g.zero                  ? InBss
@@ -451,13 +468,18 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     words({0x1b, 24, 0, 0, 0, 0});
     words({0x32, 24, 1, min_macos, sdk_macos, 0});
     words({0x80000028, 24, u32(text_off), 0, 0, 0});
-    for (StringView l : libraries)
+    for (StringView l : libraries) {
+        u32 cur_v = 0x10000, compat_v = 0x10000;
+        if (auto vit = m.dylib_versions.find(String(l)); vit != m.dylib_versions.end())
+            cur_v = vit->second.first, compat_v = vit->second.second;
         put_string_command(
-            lc, 0xc, {2, 0x10000, 0x10000},
+            lc, 0xc, {2, cur_v, compat_v},
             l.contains('/') ? String(l) : "/System/Library/Frameworks/" + String(l) + ".framework/" + String(l)
         );
+    }
+    for (const String& rp : m.rpaths) put_string_command(lc, 0x8000001c, {}, rp);
     words({0x1d, 16, u32(sign_off), u32(sign_size)});
-    u32 n_commands = u32(segs.size() + libraries.size()) + 8;
+    u32 n_commands = u32(segs.size() + libraries.size() + m.rpaths.size()) + 8;
     String head;
     for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, 2u, n_commands, u32(lc.size()), 0x200085u, 0u})
         put_le(head, v);

@@ -288,6 +288,7 @@ struct LowerShared {
     Vec<NodeInfo> node{};
     Vec<Func*> created{};
     Vec<Pair<Inst*, Func*>> cb_insts{};
+    UnorderedSet<const Func*> ftlc_dispatched{};
     std::deque<LoweredRefs> ref_store{};
     UnorderedMap<Function*, Vec<Pair<Inst*, String>>> ub_sites{};
     Atomic<TaskQueue*> helpers{nullptr};
@@ -414,6 +415,22 @@ class Lowerer {
             }
         }
         if (!prog.section_vars.empty()) place_sections(sh, bounds);
+        if constexpr (target_os_macos) {
+            auto scan_expr = [&](auto& self, const Expr* e) -> void {
+                if (!e) return;
+                if ((e->kind == ExprKind::Call || e->kind == ExprKind::FuncRef) && e->fn) sh.ftlc_dispatched.insert(e->fn);
+                for (const Expr* c : {e->a, e->b, e->third()}) self(self, c);
+                for (const Expr* c : e->cargs()) self(self, c);
+            };
+            auto scan_stmt = [&](auto& self, const Stmt* s) -> void {
+                if (!s) return;
+                for (const Expr* e : {s->expr, s->step_expr()}) scan_expr(scan_expr, e);
+                for (const Stmt* c : {s->init, s->body, s->else_stmt()}) self(self, c);
+                for (const Stmt* c : s->clist()) self(self, c);
+            };
+            for (const Func* f : prog.funcs)
+                if (calls_by_id(f) && f->body) scan_stmt(scan_stmt, f->body);
+        }
         LoweredRefs top;
         u64 bodies = 0;
         for (Func* f : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;
@@ -474,6 +491,12 @@ class Lowerer {
 #endif
 #if defined(FTL_OS_MACOS)
         if (!sh.cb_insts.empty()) {
+            Function* attach = nullptr;
+            for (Function* fn : mod.funcs)
+                if (fn->is_runtime && fn->name == "__ftl_host_attach_if_needed") {
+                    attach = fn;
+                    break;
+                }
             UnorderedMap<Func*, i32> cb_slot;
             for (auto [inst, cb] : sh.cb_insts) {
                 auto [it, fresh] = cb_slot.try_emplace(cb, i32(mod.globals.size()));
@@ -485,7 +508,7 @@ class Lowerer {
                     gl.align = 8;
                     gl.zero = false;
                     gl.readonly = false;
-                    Function* w = host_wrapper(LowerShared::node_of(cb).irf);
+                    Function* w = host_wrapper(LowerShared::node_of(cb).irf, attach);
                     mod.funcs.push_back(w);
                     mod.host_cb_slots.push_back({it->second, w});
                 }
@@ -497,7 +520,10 @@ class Lowerer {
             for (usize k = 0; k < mod.strings.size(); ++k)
                 if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
                     String().swap(mod.strings[k]);
-        if (!undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
+        if (!undefined_vars.empty() && opts.link) {
+            if (opts.undefined_vars) *opts.undefined_vars = std::move(undefined_vars);
+            else report_undefined_vars(undefined_vars);
+        }
         UnorderedSet<const Func*> uncallable;
         if (!undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
         for (auto [g, u] : undefined) {
@@ -722,6 +748,17 @@ class Lowerer {
     bool ub_ = false;
     bool in_host_va_call_ = false;
     bool dbg_ = false;
+    static bool can_host_wrap(const Func* f) {
+        if (!f || !f->ty || f->va || f->ty->variadic || (f->cls && !f->is_static)) return false;
+        auto scalar8 = [](const Type* t) { return t && t->is_scalar() && t->size <= 8; };
+        if (f->ty->base->kind != TypeKind::Void && !scalar8(f->ty->base)) return false;
+        int left[2] = {8, 8};
+        for (const Type* t : f->ty->params) {
+            if (!scalar8(t)) return false;
+            if (arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8) return false;
+        }
+        return true;
+    }
     Func* const_func_ptr(const Expr* e) const {
         if constexpr (!target_os_macos) return nullptr;
         while (e && e->kind == ExprKind::Cast) e = e->a;
@@ -914,6 +951,13 @@ class Lowerer {
         return g;
     }
     Inst* var_addr(const Var* v) {
+        if constexpr (target_os_macos)
+            if (v->undefined && !v->weak_undef && opts_.undefined_vars) {
+                Inst* slot = global_addr(v->id);
+                Inst* p = emit(Op::Load, ptr_ty, {slot});
+                p->mem = ptr_ty;
+                return p;
+            }
         return sh_.section_at.empty() ? global_addr(v->id) : section_addr(v);
     }
     [[gnu::noinline, gnu::cold]] Inst* section_addr(const Var* v) {
@@ -3061,6 +3105,10 @@ class Lowerer {
         if (stack_low()) stack_overflow(src_ ? src_->loc : e->loc);
         switch (e->kind) {
             case ExprKind::Int: {
+                if constexpr (target_os_macos)
+                    if (opts_.has_dylibs)
+                        if (Func* cb = const_func_ptr(e); cb && !sh_.ftlc_dispatched.contains(cb) && can_host_wrap(cb))
+                            return host_cb_addr(cb);
                 Ty t = value_ty(e->ty);
                 if constexpr (target_ptr_size == 4)
                     if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
@@ -3597,6 +3645,8 @@ void report_undefined(Program& prog, const Vec<UndefinedUse>& undefined, const V
     for (const UndefinedUse& u : undefined) Lowerer::report_one_undefined(prog, u.fn, u.user, units);
     diag_finish();
 }
+
+void report_undefined_vars_list(const Vec<Pair<const Var*, Func*>>& uses) { Lowerer::report_undefined_vars(uses); }
 
 int sysv_words(Type* t, char* w) {
     using enum SysvClass;
