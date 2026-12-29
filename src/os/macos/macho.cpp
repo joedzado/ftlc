@@ -11,7 +11,7 @@ using namespace IR;
 
 namespace {
 
-constexpr u64 image_base = 0x100000000;
+constexpr u64 exe_image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
 constexpr usize headers_size = 4096;
 constexpr usize stub_size = 12, sign_page = 4096;
@@ -32,16 +32,31 @@ struct Bytes {
     u64 addr;
     Vec<u8> data = {};
     [[nodiscard]] u64 end() const { return addr + data.size(); }
-    void align(u64 al) { data.resize((end() + al - 1) / al * al - addr, 0); }
+    void align(u64 al) {
+        if (al <= 1) return;
+        data.resize((end() + al - 1) / al * al - addr, 0);
+    }
     u64 put(const void* p, usize n) {
         u64 at = end();
-        data.insert(data.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        if (n > 0) data.insert(data.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
         return at;
     }
     void set(u64 at, u64 v) { std::memcpy(data.data() + (at - addr), &v, 8); }
 };
 
 u64 round_page(u64 n) { return (n + page - 1) & ~(page - 1); }
+
+void put_sleb(String& o, i64 v) {
+    bool more = true;
+    while (more) {
+        u8 b = u8(v & 0x7f);
+        v >>= 7;
+        bool sign_bit = (b & 0x40) != 0;
+        if ((v == 0 && !sign_bit) || (v == -1 && sign_bit)) more = false;
+        else b |= 0x80;
+        o += char(b);
+    }
+}
 
 void put_name16(String& o, StringView s) {
     o += s.substr(0, 16);
@@ -72,7 +87,7 @@ String rebase_opcodes(const Vec<u64>& at, const Vec<Segment>& segs) {
         usize n = 1;
         while (i + n < at.size() && at[i + n] == at[i] + 8 * n) ++n;
         usize s = 0;
-        while (at[i] >= segs[s].addr + segs[s].vm_size) ++s;
+        while (s + 1 < segs.size() && at[i] >= segs[s].addr + segs[s].vm_size) ++s;
         o += char(0x20 | s), put_uleb(o, at[i] - segs[s].addr);
         o += '\x60', put_uleb(o, n);
         i += n;
@@ -82,12 +97,40 @@ String rebase_opcodes(const Vec<u64>& at, const Vec<Segment>& segs) {
 struct Import {
     String symbol;
     usize library;
+    bool weak = false;
 };
-String bind_opcodes(const Vec<Import>& imports, usize seg, u64 off) {
+struct ExtraBind {
+    u64 addr;
+    String symbol;
+    usize library;
+    i64 addend = 0;
+    bool weak = false;
+};
+String bind_opcodes(const Vec<Import>& imports, usize got_seg, u64 got_off, const Vec<ExtraBind>& extra,
+                    const Vec<Segment>& segs) {
+    if (imports.empty() && extra.empty()) return {};
     String o = "\x51";
-    o += char(0x70 | seg), put_uleb(o, off);
-    for (const Import& i : imports)
-        o += '\x20', put_uleb(o, i.library), o += '\x40', o += i.symbol, o += '\0', o += '\x90';
+    if (!imports.empty()) {
+        o += char(0x70 | got_seg), put_uleb(o, got_off);
+        for (const Import& i : imports) {
+            o += '\x20', put_uleb(o, i.library);
+            o += char(0x40 | (i.weak ? 1 : 0)), o += i.symbol, o += '\0';
+            o += '\x90';
+        }
+    }
+    i64 cur_addend = 0;
+    for (const ExtraBind& eb : extra) {
+        usize s = 0;
+        while (s + 1 < segs.size() && eb.addr >= segs[s].addr + segs[s].vm_size) ++s;
+        o += char(0x70 | s), put_uleb(o, eb.addr - segs[s].addr);
+        o += '\x20', put_uleb(o, eb.library);
+        o += char(0x40 | (eb.weak ? 1 : 0)), o += eb.symbol, o += '\0';
+        if (eb.addend != cur_addend) {
+            o += '\x60', put_sleb(o, eb.addend);
+            cur_addend = eb.addend;
+        }
+        o += '\x90';
+    }
     return o += '\0';
 }
 void put_export_node(String& o, Span<const Pair<String, u64>> names, usize depth) {
@@ -134,41 +177,136 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
     return o;
 }
 
-}
+} // namespace
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    const u64 base_addr = m.shared_lib ? 0 : exe_image_base;
     usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
-    u64 text_addr = image_base + text_off;
+    u64 text_addr = base_addr + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     Vec<i32> work;
     auto live = [&](bool is_string, i32 k) {
-        u8& l = (is_string ? str_live : glob_live)[k];
+        if (k < 0) return;
+        u8& l = (is_string ? str_live : glob_live)[usize(k)];
         if (!l && !is_string) work.push_back(k);
         l = 1;
     };
+    for (const auto& [_, gi] : m.ftlc_vars_for_obj) live(false, gi);
+    for (const auto& [gi, _] : m.host_var_exports) live(false, gi);
+
     Vec<StringView> libraries{target_host_prefixes[0].module};
+    auto lib_ordinal = [&](StringView lib_name) -> usize {
+        StringView library = lib_name == "env" ? libraries[0] : lib_name;
+        auto at = find(libraries, library);
+        usize ord = usize(at - libraries.begin()) + 1;
+        if (at == libraries.end()) libraries.push_back(library);
+        return ord;
+    };
+
     Vec<Import> imports;
     UnorderedMap<const Function*, usize> import_index;
+    UnorderedMap<String, usize> named_import_index;
+    auto add_named_import = [&](const String& raw_sym, StringView lib_name, bool is_weak) -> usize {
+        auto [it, fresh] = named_import_index.try_emplace(raw_sym, imports.size());
+        if (fresh) imports.push_back({raw_sym, lib_ordinal(lib_name), is_weak});
+        else if (!is_weak) imports[it->second].weak = false;
+        return it->second;
+    };
+
     for (const Reloc& r : img.relocs) {
         if (r.kind != RelocKind::A64Call26) live(r.is_string, r.index);
+        else if (m.native_obj_funcs.contains(r.func)) continue;
         else if (auto it = m.host_imports.find(r.func); r.func->text_pos < 0
                  && (it != m.host_imports.end() || target_host_function(r.func->name))
-                 && import_index.try_emplace(r.func, imports.size()).second) {
-            if (it == m.host_imports.end()) {
-                imports.push_back({"_" + r.func->name.substr(target_host_prefixes[0].prefix.size()), 1});
-                continue;
-            }
-            StringView library =
-                it->second.first == "env" ? libraries[0] : StringView(it->second.first);
-            auto at = find(libraries, library);
-            imports.push_back({"_" + it->second.second, usize(at - libraries.begin()) + 1});
-            if (at == libraries.end()) libraries.push_back(library);
+                 && import_index.try_emplace(r.func, 0).second) {
+            bool is_weak = m.weak_host_imports.contains(r.func);
+            String raw_sym = it == m.host_imports.end()
+                ? "_" + r.func->name.substr(target_host_prefixes[0].prefix.size())
+                : "_" + it->second.second;
+            StringView lib = it == m.host_imports.end() ? libraries[0] : StringView(it->second.first);
+            import_index[r.func] = add_named_import(raw_sym, lib, is_weak);
         }
     }
+
+    // Scan native Mach-O .o BRANCH26 relocations to dylib imports before finalizing n_func_imports so they get stubs.
+    Vec<String> local_got_syms;
+    UnorderedMap<String, usize> local_got_index;
+    auto ensure_local_got = [&](const String& key) -> usize {
+        auto [it, fresh] = local_got_index.try_emplace(key, local_got_syms.size());
+        if (fresh) local_got_syms.push_back(key);
+        return it->second;
+    };
+
+    Ftl::Macos::NativeObjSet* nobjs = m.native_objs.get();
+    if (nobjs && !nobjs->empty()) {
+        for (usize oi = 0; oi < nobjs->objects.size(); ++oi) {
+            const auto& obj = *nobjs->objects[oi];
+            for (const auto& sec : obj.sections) {
+                if (sec.kind == Ftl::Macos::ObjSecKind::Skip) continue;
+                for (const auto& rel : sec.relocs) {
+                    if (!rel.is_extern || rel.sym_or_sect >= obj.symbols.size()) continue;
+                    const auto& sym = obj.symbols[rel.sym_or_sect];
+                    if (rel.type == 2 || rel.type == 3) { // ARM64_RELOC_BRANCH26 / PAGE21
+                        if (sym.is_undef() && !nobjs->defined.contains(sym.name)
+                            && !m.ftlc_exports_for_obj.contains(sym.name)) {
+                            if (auto dit = m.obj_dylib_imports.find(sym.name); dit != m.obj_dylib_imports.end()) {
+                                bool wk = sym.is_weak_ref() || m.obj_weak_imports.contains(sym.name);
+                                add_named_import("_" + dit->second.second, dit->second.first, wk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     while (!work.empty())
         for (const auto& r : m.globals[take_back(work)].relocs)
             if (r.global_index >= 0 || r.string_index >= 0)
                 live(r.global_index < 0, r.global_index < 0 ? r.string_index : r.global_index);
+
+    usize n_func_imports = imports.size();
+
+    // Remaining GOT-only dylib imports (FTLC extern data variables + native .o GOT_LOAD / POINTER_TO_GOT relocs).
+    UnorderedMap<usize, usize> var_import_slot;
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        if (!glob_live[i]) continue;
+        auto it = m.host_var_imports.find(i32(i));
+        if (it == m.host_var_imports.end()) continue;
+        bool wk = m.weak_var_imports.contains(i32(i));
+        var_import_slot[i] = add_named_import("_" + it->second.second, it->second.first, wk);
+    }
+
+    if (nobjs && !nobjs->empty()) {
+        for (usize oi = 0; oi < nobjs->objects.size(); ++oi) {
+            const auto& obj = *nobjs->objects[oi];
+            for (const auto& sec : obj.sections) {
+                if (sec.kind == Ftl::Macos::ObjSecKind::Skip) continue;
+                for (const auto& rel : sec.relocs) {
+                    if (rel.type != 5 && rel.type != 6 && rel.type != 7) continue;
+                    if (rel.is_extern && rel.sym_or_sect < obj.symbols.size()) {
+                        const auto& sym = obj.symbols[rel.sym_or_sect];
+                        if (sym.is_undef() && !nobjs->defined.contains(sym.name)
+                            && !m.ftlc_exports_for_obj.contains(sym.name)
+                            && !m.ftlc_vars_for_obj.contains(sym.name)) {
+                            if (auto dit = m.obj_dylib_imports.find(sym.name); dit != m.obj_dylib_imports.end()) {
+                                bool wk = sym.is_weak_ref() || m.obj_weak_imports.contains(sym.name);
+                                add_named_import("_" + dit->second.second, dit->second.first, wk);
+                                continue;
+                            }
+                        }
+                        String key = sym.is_ext()
+                            ? "E:" + sym.name
+                            : "L:" + std::to_string(oi) + ":" + std::to_string(rel.sym_or_sect);
+                        ensure_local_got(key);
+                    } else if (!rel.is_extern) {
+                        String key = "S:" + std::to_string(oi) + ":" + std::to_string(rel.sym_or_sect);
+                        ensure_local_got(key);
+                    }
+                }
+            }
+        }
+    }
 
     enum : u8 { Text, Const, Data };
     Vec<u8> place(m.globals.size(), Data);
@@ -176,17 +314,41 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (usize i = 0; i < m.globals.size(); ++i)
         if (m.globals[i].readonly && !m.globals[i].zero && !m.globals[i].tls) constant(i);
     for (i32 g : m.const_pool) constant(usize(g));
+    for (const auto& r : m.host_cb_relocs) {
+        usize gi = usize(r.global);
+        if (m.globals[gi].readonly || m.globals[gi].name.starts_with("__ftl_cb.")) place[gi] = Const;
+    }
+
+    // Place native .o __TEXT,__text sections right after FTLC's generated code.
+    usize total_text_size = img.code_size;
+    u32 max_text_align = img.code_align;
+    if (nobjs && !nobjs->empty()) {
+        for (auto& obj : nobjs->objects) {
+            for (auto& sec : obj->sections) {
+                if (sec.kind != Ftl::Macos::ObjSecKind::Text) continue;
+                u32 al = std::max<u32>(4, 1u << sec.align_log2);
+                max_text_align = std::max(max_text_align, al);
+                total_text_size = (total_text_size + al - 1) & ~usize(al - 1);
+                sec.final_addr = text_addr + total_text_size;
+                total_text_size += usize(sec.size);
+            }
+        }
+    }
+
     Vec<u64> str_addr(m.strings.size(), 0), glob_addr(m.globals.size(), 0);
     auto put_globals = [&](Bytes& to, u8 where) {
         for (usize i = 0; i < m.globals.size(); ++i) {
             const auto& g = m.globals[i];
-            if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb || place[i] != where) continue;
+            if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb || place[i] != where
+                || var_import_slot.contains(i) || m.native_obj_vars.contains(i32(i)))
+                continue;
             to.align(g.align);
             glob_addr[i] = to.put(g.data.data(), g.data.size());
         }
     };
-    u64 stubs = (text_addr + img.code_size + 15) & ~u64{15};
-    Bytes ro{stubs + imports.size() * stub_size};
+
+    u64 stubs = (text_addr + total_text_size + 15) & ~u64{15};
+    Bytes ro{stubs + n_func_imports * stub_size};
     UnorderedMap<StringView, u64> pooled;
     for (usize i = 0; i < m.strings.size(); ++i) {
         if (!str_live[i]) continue;
@@ -195,12 +357,79 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         if (fresh) ro.put(m.strings[i].c_str(), m.strings[i].size() + 1);
     }
     put_globals(ro, Text);
+    if (nobjs && !nobjs->empty()) {
+        for (auto& obj : nobjs->objects)
+            for (auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::Const) {
+                    ro.align(1ull << sec.align_log2);
+                    sec.final_addr = ro.put(sec.bytes.data(), sec.bytes.size());
+                }
+    }
+
     Bytes con{round_page(ro.end())};
     u64 got = con.addr;
     con.data.resize(imports.size() * 8, 0);
+    for (auto [gi, slot_idx] : var_import_slot) glob_addr[gi] = got + 8 * slot_idx;
+
+    u64 local_got_base = con.end();
+    con.data.resize(con.data.size() + local_got_syms.size() * 8, 0);
+
+    UnorderedMap<usize, u64> native_var_slot_addr;
+    for (const auto& [gi, _] : m.native_obj_vars) {
+        if (!glob_live[usize(gi)]) continue;
+        con.align(8);
+        u64 z = 0;
+        u64 slot = con.put(&z, 8);
+        glob_addr[usize(gi)] = slot;
+        native_var_slot_addr[usize(gi)] = slot;
+    }
+
     put_globals(con, Const);
+    if (nobjs && !nobjs->empty()) {
+        for (auto& obj : nobjs->objects)
+            for (auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::DataConst) {
+                    con.align(1ull << sec.align_log2);
+                    sec.final_addr = con.put(sec.bytes.data(), sec.bytes.size());
+                }
+    }
+
+    // Optional __mod_init_func section inside __DATA_CONST (for -dynamiclib entry + Clang .o constructors).
+    bool has_obj_mod_init = false;
+    if (nobjs)
+        for (const auto& obj : nobjs->objects)
+            for (const auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::ModInit && sec.size > 0) has_obj_mod_init = true;
+    u64 mod_init_addr = 0, mod_init_size = 0;
+    if (m.shared_lib || has_obj_mod_init) {
+        con.align(8);
+        mod_init_addr = con.end();
+        if (m.shared_lib) {
+            u64 z = 0;
+            con.put(&z, 8);
+        }
+        if (nobjs)
+            for (auto& obj : nobjs->objects)
+                for (auto& sec : obj->sections)
+                    if (sec.kind == Ftl::Macos::ObjSecKind::ModInit) {
+                        con.align(8);
+                        sec.final_addr = con.put(sec.bytes.data(), sec.bytes.size());
+                    }
+        mod_init_size = con.end() - mod_init_addr;
+    }
+    u64 con_const_size = mod_init_size ? (mod_init_addr - con.addr) : con.data.size();
+
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
+    if (nobjs && !nobjs->empty()) {
+        for (auto& obj : nobjs->objects)
+            for (auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::Data) {
+                    data.align(1ull << sec.align_log2);
+                    sec.final_addr = data.put(sec.bytes.data(), sec.bytes.size());
+                }
+    }
+
     u32 tls_align = 64;
     for (usize i = 0; i < m.globals.size(); ++i)
         if (m.globals[i].tls && glob_live[i]) {
@@ -231,18 +460,136 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (bool big : {false, true})
         for (usize i = 0; i < m.globals.size(); ++i) {
             const auto& g = m.globals[i];
-            if (!g.zero || g.tls || !glob_live[i] || (g.size >= (1u << 20)) != big) continue;
+            if (!g.zero || g.tls || !glob_live[i] || var_import_slot.contains(i) || m.native_obj_vars.contains(i32(i))
+                || (g.size >= (1u << 20)) != big)
+                continue;
             bss = (bss + g.align - 1) / g.align * g.align;
             glob_addr[i] = bss;
             bss += g.size;
         }
+    UnorderedMap<String, u64> common_addrs;
+    if (nobjs && !nobjs->empty()) {
+        for (auto& obj : nobjs->objects) {
+            for (auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::Zero) {
+                    u64 al = 1ull << sec.align_log2;
+                    bss = (bss + al - 1) & ~(al - 1);
+                    sec.final_addr = bss;
+                    bss += sec.size;
+                }
+            for (auto& sym : obj->symbols) {
+                if ((sym.type & 0xe0u) == 0 && sym.is_common() && !sym.name.empty()) {
+                    auto def_it = nobjs->defined.find(sym.name);
+                    if (def_it != nobjs->defined.end()) {
+                        const auto& dsym = nobjs->objects[def_it->second.first]->symbols[def_it->second.second];
+                        if (dsym.is_sect()) continue;
+                    }
+                    auto [cit, fresh] = common_addrs.try_emplace(sym.name, 0);
+                    if (fresh) {
+                        u64 al = std::min<u64>(16, std::bit_floor(std::max<u64>(1, sym.value)));
+                        bss = (bss + al - 1) & ~(al - 1);
+                        cit->second = bss;
+                        bss += sym.value;
+                    }
+                    sym.common_addr = cit->second;
+                }
+            }
+        }
+    }
+
+    auto resolve_obj_sym = [&](usize oi, const Ftl::Macos::ObjSymbol& sym, bool& is_dylib_imp,
+                               usize& imp_idx) -> u64 {
+        is_dylib_imp = false;
+        imp_idx = 0;
+        const auto& obj = *nobjs->objects[oi];
+        if (sym.is_sect()) {
+            if (sym.sect == 0 || sym.sect > obj.sections.size()) return 0;
+            const auto& sec = obj.sections[sym.sect - 1];
+            return sec.final_addr + (sym.value - sec.orig_addr);
+        }
+        if (sym.is_common()) {
+            if (auto cit = common_addrs.find(sym.name); cit != common_addrs.end()) return cit->second;
+        }
+        if (!sym.name.empty()) {
+            if (auto dit = nobjs->defined.find(sym.name); dit != nobjs->defined.end()) {
+                const auto& dobj = *nobjs->objects[dit->second.first];
+                const auto& dsym = dobj.symbols[dit->second.second];
+                if (dsym.is_sect() && dsym.sect > 0 && dsym.sect <= dobj.sections.size()) {
+                    const auto& dsec = dobj.sections[dsym.sect - 1];
+                    return dsec.final_addr + (dsym.value - dsec.orig_addr);
+                }
+                if (dsym.is_common()) return common_addrs[sym.name];
+            }
+            if (auto fit = m.ftlc_exports_for_obj.find(sym.name); fit != m.ftlc_exports_for_obj.end())
+                if (fit->second->text_pos >= 0) return text_addr + u64(fit->second->text_pos);
+            if (auto vit = m.ftlc_vars_for_obj.find(sym.name); vit != m.ftlc_vars_for_obj.end())
+                return glob_addr[usize(vit->second)];
+            if (auto nit = named_import_index.find(sym.name); nit != named_import_index.end()) {
+                is_dylib_imp = true;
+                imp_idx = nit->second;
+                return got + 8 * imp_idx;
+            }
+            if (auto oit = m.obj_dylib_imports.find(sym.name); oit != m.obj_dylib_imports.end()) {
+                // Only referenced by a data UNSIGNED relocation (not BRANCH26/GOT); handled via ExtraBind.
+                is_dylib_imp = true;
+                return 0;
+            }
+            if (sym.is_weak_ref() || m.obj_weak_imports.contains(sym.name)) return 0;
+        }
+        fatal("undefined symbol '%s' referenced from '%s'", sym.name.c_str(), obj.origin.c_str());
+    };
+
+    auto resolve_named_obj_sym = [&](const String& raw_name) -> u64 {
+        if (!nobjs) fatal("internal: missing native object set for '%s'", raw_name.c_str());
+        auto dit = nobjs->defined.find(raw_name);
+        if (dit == nobjs->defined.end()) fatal("internal: missing native symbol '%s'", raw_name.c_str());
+        bool dummy_imp = false;
+        usize dummy_idx = 0;
+        return resolve_obj_sym(dit->second.first, nobjs->objects[dit->second.first]->symbols[dit->second.second],
+                               dummy_imp, dummy_idx);
+    };
 
     Vec<u64> pointers;
+    Vec<ExtraBind> extra_binds;
     auto pointer = [&](u64 at, u64 v) { (at < data.addr ? con : data).set(at, v), pointers.push_back(at); };
     pointer(tcb, tcb);
+    if (m.shared_lib && mod_init_addr) pointer(mod_init_addr, text_addr);
+    for (auto [gi, slot_addr] : native_var_slot_addr)
+        pointer(slot_addr, resolve_named_obj_sym(m.native_obj_vars.at(i32(gi))));
+
+    // Populate local GOT slots for native .o GOT accesses to non-dylib targets.
+    if (nobjs && !local_got_syms.empty()) {
+        for (usize li = 0; li < local_got_syms.size(); ++li) {
+            const String& key = local_got_syms[li];
+            u64 slot = local_got_base + 8 * li, target = 0;
+            if (key.starts_with("E:")) {
+                String nm = key.substr(2);
+                if (nobjs->defined.contains(nm)) target = resolve_named_obj_sym(nm);
+                else if (auto fit = m.ftlc_exports_for_obj.find(nm); fit != m.ftlc_exports_for_obj.end())
+                    target = text_addr + u64(fit->second->text_pos);
+                else if (auto vit = m.ftlc_vars_for_obj.find(nm); vit != m.ftlc_vars_for_obj.end())
+                    target = glob_addr[usize(vit->second)];
+            } else if (key.starts_with("L:")) {
+                usize c = key.find(':', 2);
+                usize oi = std::strtoull(key.substr(2, c - 2).c_str(), nullptr, 10);
+                usize si = std::strtoull(key.substr(c + 1).c_str(), nullptr, 10);
+                bool d1 = false;
+                usize d2 = 0;
+                target = resolve_obj_sym(oi, nobjs->objects[oi]->symbols[si], d1, d2);
+            } else if (key.starts_with("S:")) {
+                usize c = key.find(':', 2);
+                usize oi = std::strtoull(key.substr(2, c - 2).c_str(), nullptr, 10);
+                usize s1 = std::strtoull(key.substr(c + 1).c_str(), nullptr, 10);
+                if (s1 > 0 && s1 <= nobjs->objects[oi]->sections.size())
+                    target = nobjs->objects[oi]->sections[s1 - 1].final_addr;
+            }
+            if (target != 0) pointer(slot, target);
+        }
+    }
+
     for (usize i = 0; i < m.globals.size(); ++i) {
         const auto& g = m.globals[i];
-        if (g.zero || !glob_live[i]) continue;
+        if (g.zero || !glob_live[i] || var_import_slot.contains(i) || m.native_obj_vars.contains(i32(i))) continue;
         for (const auto& r : g.relocs) {
             u64 v = (r.global_index >= 0 ? glob_addr[r.global_index]
                                          : str_addr[r.string_index]) + u64(r.addend);
@@ -259,7 +606,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         std::memcpy(
             data.data.data() + (tcb + 64 - data.addr), data.data.data() + (tls_init_start - data.addr), tls_init
         );
-    sort(pointers);
+    for (const auto& r : m.host_cb_relocs)
+        if (glob_live[usize(r.global)] && r.wrapper->text_pos >= 0)
+            pointer(glob_addr[usize(r.global)] + r.offset, text_addr + u64(r.wrapper->text_pos));
 
     auto patch = [](u8* at, u32 bits) {
         u32 w;
@@ -273,6 +622,168 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             fatal("static data too large: an object lies more than 4 GiB from the code");
         patch(at, u32(pages & 3) << 29 | (u32(pages >> 2) & 0x7FFFF) << 5);
     };
+
+    // Apply ARM64 relocations inside native Mach-O .o sections.
+    if (nobjs && !nobjs->empty()) {
+        for (usize oi = 0; oi < nobjs->objects.size(); ++oi) {
+            auto& obj = *nobjs->objects[oi];
+            for (auto& sec : obj.sections) {
+                if (sec.kind == Ftl::Macos::ObjSecKind::Skip || sec.kind == Ftl::Macos::ObjSecKind::Zero
+                    || sec.relocs.empty())
+                    continue;
+                u8* sec_buf = nullptr;
+                if (sec.kind == Ftl::Macos::ObjSecKind::Text) sec_buf = sec.bytes.data();
+                else if (sec.kind == Ftl::Macos::ObjSecKind::Const)
+                    sec_buf = ro.data.data() + (sec.final_addr - ro.addr);
+                else if (sec.kind == Ftl::Macos::ObjSecKind::DataConst || sec.kind == Ftl::Macos::ObjSecKind::ModInit)
+                    sec_buf = con.data.data() + (sec.final_addr - con.addr);
+                else sec_buf = data.data.data() + (sec.final_addr - data.addr);
+
+                i64 pending_addend = 0;
+                bool has_sub = false;
+                u64 sub_addr = 0;
+                for (const auto& rel : sec.relocs) {
+                    if (rel.type == 10) { // ARM64_RELOC_ADDEND
+                        i32 s24 = i32(rel.sym_or_sect & 0xffffffu);
+                        if (s24 & 0x800000) s24 |= ~0xffffff;
+                        pending_addend = s24;
+                        continue;
+                    }
+                    bool is_imp = false;
+                    usize imp_i = 0;
+                    u64 target = 0, orig_base = 0;
+                    if (rel.is_extern) {
+                        if (rel.sym_or_sect < obj.symbols.size())
+                            target = resolve_obj_sym(oi, obj.symbols[rel.sym_or_sect], is_imp, imp_i);
+                    } else if (rel.sym_or_sect > 0 && rel.sym_or_sect <= obj.sections.size()) {
+                        const auto& tsec = obj.sections[rel.sym_or_sect - 1];
+                        target = tsec.final_addr;
+                        orig_base = tsec.orig_addr;
+                    }
+                    if (rel.type == 1) { // ARM64_RELOC_SUBTRACTOR
+                        sub_addr = target;
+                        has_sub = true;
+                        continue;
+                    }
+                    if (rel.addr >= sec.size) {
+                        pending_addend = 0;
+                        has_sub = false;
+                        continue;
+                    }
+                    u8* at = sec_buf + rel.addr;
+                    u64 pc = sec.final_addr + rel.addr;
+                    auto got_slot_for = [&]() -> u64 {
+                        if (is_imp) return got + 8 * imp_i;
+                        String key;
+                        if (rel.is_extern) {
+                            const auto& sym = obj.symbols[rel.sym_or_sect];
+                            key = sym.is_ext() ? "E:" + sym.name
+                                               : "L:" + std::to_string(oi) + ":" + std::to_string(rel.sym_or_sect);
+                        } else {
+                            key = "S:" + std::to_string(oi) + ":" + std::to_string(rel.sym_or_sect);
+                        }
+                        return local_got_base + 8 * local_got_index.at(key);
+                    };
+                    switch (rel.type) {
+                        case 0: { // ARM64_RELOC_UNSIGNED
+                            if (rel.length == 3) {
+                                i64 inl = 0;
+                                std::memcpy(&inl, at, 8);
+                                if (is_imp && !has_sub) {
+                                    const auto& sym = obj.symbols[rel.sym_or_sect];
+                                    const auto& di = m.obj_dylib_imports.at(sym.name);
+                                    bool wk = sym.is_weak_ref() || m.obj_weak_imports.contains(sym.name);
+                                    extra_binds.push_back(
+                                        {pc, "_" + di.second, lib_ordinal(di.first), inl + pending_addend, wk}
+                                    );
+                                    u64 z = 0;
+                                    std::memcpy(at, &z, 8);
+                                } else {
+                                    u64 v = u64(i64(target - orig_base) + inl + pending_addend)
+                                        - (has_sub ? sub_addr : 0);
+                                    std::memcpy(at, &v, 8);
+                                    if (!has_sub && v != 0 && pc >= con.addr) pointers.push_back(pc);
+                                }
+                            } else if (rel.length == 2) {
+                                i32 inl = 0;
+                                std::memcpy(&inl, at, 4);
+                                u32 v = u32(i64(target - orig_base) + inl + pending_addend - (has_sub ? i64(sub_addr) : 0));
+                                std::memcpy(at, &v, 4);
+                            }
+                            break;
+                        }
+                        case 2: { // ARM64_RELOC_BRANCH26
+                            u64 dest = is_imp ? (stubs + imp_i * stub_size) : u64(i64(target) + pending_addend);
+                            u32 w = 0;
+                            std::memcpy(&w, at, 4);
+                            i64 off = i64(dest - pc);
+                            if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) fatal("text too large for a64 branches");
+                            w = (w & 0xFC000000u) | (u32(off >> 2) & 0x03FFFFFFu);
+                            std::memcpy(at, &w, 4);
+                            break;
+                        }
+                        case 3: { // ARM64_RELOC_PAGE21
+                            u64 base_t = is_imp ? (stubs + imp_i * stub_size) : (target - orig_base);
+                            u64 dest = u64(i64(base_t) + pending_addend);
+                            u32 w = 0;
+                            std::memcpy(&w, at, 4);
+                            w &= ~0x60FFFFE0u;
+                            std::memcpy(at, &w, 4);
+                            adrp(at, pc, dest);
+                            break;
+                        }
+                        case 4: { // ARM64_RELOC_PAGEOFF12
+                            u64 base_t = is_imp ? (stubs + imp_i * stub_size) : (target - orig_base);
+                            u64 dest = u64(i64(base_t) + pending_addend);
+                            u32 w = 0;
+                            std::memcpy(&w, at, 4);
+                            u32 scale = ((w & 0x3B000000u) == 0x39000000u) ? a64_lo12_scale(w) : 0;
+                            w &= ~(0xFFFu << 10);
+                            w |= u32((dest & 0xFFFu) >> scale) << 10;
+                            std::memcpy(at, &w, 4);
+                            break;
+                        }
+                        case 5: { // ARM64_RELOC_GOT_LOAD_PAGE21
+                            u64 slot = got_slot_for();
+                            u32 w = 0;
+                            std::memcpy(&w, at, 4);
+                            w &= ~0x60FFFFE0u;
+                            std::memcpy(at, &w, 4);
+                            adrp(at, pc, slot);
+                            break;
+                        }
+                        case 6: { // ARM64_RELOC_GOT_LOAD_PAGEOFF12
+                            u64 slot = got_slot_for();
+                            u32 w = 0;
+                            std::memcpy(&w, at, 4);
+                            w &= ~(0xFFFu << 10);
+                            w |= u32((slot & 0xFFFu) >> 3) << 10;
+                            std::memcpy(at, &w, 4);
+                            break;
+                        }
+                        case 7: { // ARM64_RELOC_POINTER_TO_GOT
+                            u64 slot = got_slot_for();
+                            if (rel.pcrel && rel.length == 2) {
+                                u32 v = u32(i64(slot) - i64(pc));
+                                std::memcpy(at, &v, 4);
+                            } else if (!rel.pcrel && rel.length == 3) {
+                                std::memcpy(at, &slot, 8);
+                                if (pc >= con.addr) pointers.push_back(pc);
+                            }
+                            break;
+                        }
+                        default: break;
+                    }
+                    pending_addend = 0;
+                    has_sub = false;
+                }
+            }
+        }
+    }
+
+    sort(pointers);
+    pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
+
     for (const Reloc& r : img.relocs) {
         u8* at = img.code + r.at;
         u64 pc = text_addr + r.at;
@@ -281,8 +792,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             : (r.is_string ? str_addr : glob_addr)[r.index] + u64(r.addend);
         switch (r.kind) {
             case RelocKind::A64Call26: {
-                auto it = import_index.find(r.func);
-                if (it != import_index.end()) addr = stubs + it->second * stub_size;
+                if (auto nit = m.native_obj_funcs.find(r.func); nit != m.native_obj_funcs.end())
+                    addr = resolve_named_obj_sym(nit->second);
+                else if (auto it = import_index.find(r.func); it != import_index.end())
+                    addr = stubs + it->second * stub_size;
                 else if (r.func->text_pos >= 0) addr = text_addr + u64(r.func->text_pos);
                 else if (r.func->undefined) break;
                 else fatal("internal: call to unemitted function '{}'", r.func->name);
@@ -310,24 +823,29 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     }
 
     Vec<Segment> segs;
-    auto off_of = [](u64 addr) { return addr - image_base; };
-    segs.push_back({.name = "__PAGEZERO", .vm_size = image_base});
+    auto off_of = [&](u64 addr) { return addr - base_addr; };
+    if (!m.shared_lib) segs.push_back({.name = "__PAGEZERO", .vm_size = exe_image_base});
     segs.push_back(
         {.name = "__TEXT",
-         .addr = image_base,
-         .vm_size = con.addr - image_base,
-         .size = con.addr - image_base,
+         .addr = base_addr,
+         .vm_size = con.addr - base_addr,
+         .size = con.addr - base_addr,
          .prot = 5}
     );
     segs.back().sections = {
-        {"__text", text_addr, img.code_size, text_off, u32(std::countr_zero(img.code_align)), 0x80000400},
+        {"__text", text_addr, total_text_size, text_off, u32(std::countr_zero(max_text_align)), 0x80000400},
         {"__stubs", stubs, ro.addr - stubs, off_of(stubs), 2, 0x80000400},
         {"__const", ro.addr, ro.data.size(), off_of(ro.addr)}
     };
+    usize data_const_seg_idx = segs.size();
     segs.push_back(
         {"__DATA_CONST", con.addr, data.addr - con.addr, off_of(con.addr), data.addr - con.addr, 3, 0x10, {}}
     );
-    segs.back().sections = {{"__const", con.addr, con.data.size(), off_of(con.addr), 3}};
+    segs.back().sections = {{"__const", con.addr, con_const_size, off_of(con.addr), 3}};
+    if (mod_init_size > 0)
+        segs.back().sections.push_back(
+            {"__mod_init_func", mod_init_addr, mod_init_size, off_of(mod_init_addr), 3, 0x9}
+        );
     segs.push_back(
         {"__DATA",
          data.addr,
@@ -346,12 +864,18 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     file.reserve(segs.back().off + segs.back().size + (1 << 16));
     file.append(text_off, '\0');
     auto put_at = [&](u64 off, const void* p, usize n) {
-        file.append(off - file.size(), '\0');
-        file.append(static_cast<const char*>(p), n);
+        if (off > file.size()) file.append(off - file.size(), '\0');
+        if (n > 0) file.append(static_cast<const char*>(p), n);
     };
     put_at(text_off, img.code, img.code_size);
+    if (nobjs && !nobjs->empty()) {
+        for (const auto& obj : nobjs->objects)
+            for (const auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::Text && !sec.bytes.empty())
+                    put_at(off_of(sec.final_addr), sec.bytes.data(), sec.bytes.size());
+    }
     file.append(off_of(stubs) - file.size(), '\0');
-    for (usize k = 0; k < imports.size(); ++k) {
+    for (usize k = 0; k < n_func_imports; ++k) {
         u64 slot = got + 8 * k;
         u32 w[3] = {0x90000010, 0xF9400210 | u32((slot & 0xFFF) >> 3) << 10, 0xD61F0200};
         adrp(reinterpret_cast<u8*>(w), stubs + k * stub_size, slot);
@@ -362,8 +886,11 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     put_at(off_of(data.addr), data.data.data(), data.data.size());
     file.append(segs.back().off + segs.back().size - file.size(), '\0');
 
+    u8 sec_in_text = 1, sec_in_text_const = 3, sec_in_data_const = 4,
+       sec_in_data = u8(4 + (mod_init_size > 0 ? 1 : 0) + 1), sec_in_bss = u8(sec_in_data + 1);
+
     String symbols, strings(1, '\0');
-    u32 n_local = 0;
+    u32 n_local = 0, n_extdef = 0;
     auto symbol = [&](StringView name, u8 type, u8 section, u16 desc, u64 addr) {
         put_le(symbols, u32(strings.size())), put_le(symbols, type), put_le(symbols, section);
         put_le(symbols, desc), put_le(symbols, addr);
@@ -374,28 +901,60 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         append_shown_name(shown, name);
         symbol(shown, 0x0e, section, 0, addr), ++n_local;
     };
-    enum : u8 { InText = 1, InTextConst = 3, InDataConst = 4, InData = 5, InBss = 6 };
     if (img.debug || img.symbols || debug_env().syms)
         for (const Function* f : m.funcs)
-            if (f->text_pos >= 0) local(f->name, InText, text_addr + u64(f->text_pos));
+            if (f->text_pos >= 0) local(f->name, sec_in_text, text_addr + u64(f->text_pos));
     if (img.debug || img.symbols)
         for (usize i = 0; i < m.globals.size(); ++i) {
             const Global& g = m.globals[i];
-            if (!glob_live[i] || g.tls || g.name.empty() || g.name[0] == '.') continue;
+            if (!glob_live[i] || g.tls || var_import_slot.contains(i) || m.native_obj_vars.contains(i32(i))
+                || g.name.empty() || g.name[0] == '.')
+                continue;
             local(
                 g.name,
-                g.zero                  ? InBss
-                    : place[i] == Text  ? InTextConst
-                    : place[i] == Const ? InDataConst
-                                        : InData,
+                g.zero                  ? sec_in_bss
+                    : place[i] == Text  ? sec_in_text_const
+                    : place[i] == Const ? sec_in_data_const
+                                        : sec_in_data,
                 glob_addr[i]
             );
         }
-    for (const Import& i : imports) symbol(i.symbol, 1, 0, u16(i.library << 8), 0);
-    Vec<Pair<String, u64>> exported;
+
+    struct ExpSym {
+        String name;
+        u64 off;
+        u8 sect;
+        u64 vm_addr;
+    };
+    Vec<ExpSym> exp_syms;
     for (const auto& [f, name] : m.host_exports)
-        exported.push_back({"_" + name, text_off + u64(f->text_pos)});
-    sort(exported);
+        if (f->text_pos >= 0)
+            exp_syms.push_back({"_" + name, text_off + u64(f->text_pos), sec_in_text, text_addr + u64(f->text_pos)});
+    for (const auto& [gi, name] : m.host_var_exports)
+        if (gi >= 0 && usize(gi) < m.globals.size() && glob_live[usize(gi)]) {
+            usize idx = usize(gi);
+            u8 sc = m.globals[idx].zero ? sec_in_bss
+                : place[idx] == Text    ? sec_in_text_const
+                : place[idx] == Const   ? sec_in_data_const
+                                        : sec_in_data;
+            exp_syms.push_back({"_" + name, off_of(glob_addr[idx]), sc, glob_addr[idx]});
+        }
+    sort(exp_syms, [](const ExpSym& a, const ExpSym& b) { return a.name < b.name; });
+    exp_syms.erase(
+        std::unique(exp_syms.begin(), exp_syms.end(), [](const ExpSym& a, const ExpSym& b) { return a.name == b.name; }),
+        exp_syms.end()
+    );
+    Vec<Pair<String, u64>> exported;
+    exported.reserve(exp_syms.size());
+    for (const ExpSym& es : exp_syms) {
+        symbol(es.name, 0x0f, es.sect, 0, es.vm_addr);
+        ++n_extdef;
+        exported.push_back({es.name, es.off});
+    }
+
+    for (const Import& i : imports)
+        symbol(i.symbol, 1, 0, u16(i.library << 8) | (i.weak ? 0x0040u : 0u), 0);
+
     String exports;
     if (!exported.empty()) put_export_node(exports, exported, 0);
     Vec<Pair<const char*, String>> parts;
@@ -417,12 +976,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     }
     Segment link{.name = "__LINKEDIT", .addr = vm_end, .off = file.size(), .prot = 1};
     auto blob = [&](const String& s) {
+        if (s.empty()) return 0u;
         file.append((8 - file.size() % 8) % 8, '\0');
         file += s;
         return u32(file.size() - s.size());
     };
-    String rebase = rebase_opcodes(pointers, segs), bind = bind_opcodes(imports, 2, 0);
-    u32 rebase_off = blob(rebase), bind_off = blob(bind), exports_off = exports.empty() ? 0 : blob(exports),
+    String rebase = rebase_opcodes(pointers, segs),
+           bind = bind_opcodes(imports, data_const_seg_idx, 0, extra_binds, segs);
+    u32 rebase_off = blob(rebase), bind_off = blob(bind), exports_off = blob(exports),
         sym_off = blob(symbols), str_off = blob(strings);
     file.append((16 - file.size() % 16) % 16, '\0');
     String ident(StringView(path).substr(StringView(path).rfind('/') + 1));
@@ -431,31 +992,51 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     segs.push_back(std::move(link));
 
     String lc;
+    u32 extra_cmds = 0;
     for (const Segment& s : segs) put_segment(lc, s);
     u32 n_imports = u32(imports.size());
     auto words = [&](InitList<u32> l) {
         for (u32 v : l) put_le(lc, v);
+        ++extra_cmds;
     };
     words(
         {0x80000022, 48, rebase_off, u32(rebase.size()), bind_off, u32(bind.size()), 0, 0, 0,
          0, exports_off, u32(exports.size())}
     );
-    words({2, 24, sym_off, n_local + n_imports, str_off, u32(strings.size())});
-    words({0xb, 80, 0, n_local, n_local, 0, n_local, n_imports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-    put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
+    words({2, 24, sym_off, n_local + n_extdef + n_imports, str_off, u32(strings.size())});
+    words({0xb, 80, 0, n_local, n_local, n_extdef, n_local + n_extdef, n_imports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    if (m.shared_lib) {
+        String iname = m.install_name.empty() ? String(path) : m.install_name;
+        put_string_command(lc, 0xd, {1, 0x10000, 0x10000}, iname);
+        ++extra_cmds;
+    } else {
+        put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
+        ++extra_cmds;
+    }
     usize uuid = 32 + lc.size() + 8;
     words({0x1b, 24, 0, 0, 0, 0});
     words({0x32, 24, 1, min_macos, sdk_macos, 0});
-    words({0x80000028, 24, u32(text_off), 0, 0, 0});
-    for (StringView l : libraries)
+    if (!m.shared_lib) words({0x80000028, 24, u32(text_off), 0, 0, 0});
+    for (StringView l : libraries) {
+        u32 cur_v = 0x10000, compat_v = 0x10000;
+        if (auto vit = m.dylib_versions.find(String(l)); vit != m.dylib_versions.end())
+            cur_v = vit->second.first, compat_v = vit->second.second;
         put_string_command(
-            lc, 0xc, {2, 0x10000, 0x10000},
+            lc, 0xc, {2, cur_v, compat_v},
             l.contains('/') ? String(l) : "/System/Library/Frameworks/" + String(l) + ".framework/" + String(l)
         );
+        ++extra_cmds;
+    }
+    for (const String& rp : m.rpaths) {
+        put_string_command(lc, 0x8000001c, {}, rp);
+        ++extra_cmds;
+    }
     words({0x1d, 16, u32(sign_off), u32(sign_size)});
-    u32 n_commands = u32(segs.size() + libraries.size()) + 8;
+    u32 n_commands = u32(segs.size()) + extra_cmds;
+    u32 filetype = m.shared_lib ? 6u : 2u;
+    u32 mh_flags = m.shared_lib ? 0x00100085u : 0x00200085u;
     String head;
-    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, 2u, n_commands, u32(lc.size()), 0x200085u, 0u})
+    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, filetype, n_commands, u32(lc.size()), mh_flags, 0u})
         put_le(head, v);
     head += lc;
     if (head.size() > headers_size) fatal("internal: the Mach-O load commands take %zu bytes", head.size());
@@ -476,7 +1057,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     id[8] = u8((id[8] & 0x3F) | 0x80);
     file.replace(uuid, 16, reinterpret_cast<const char*>(id.data()), 16);
     hash_page(0);
-    String sign = signature(file, ident, con.addr - image_base, hashes);
+    String sign = signature(file, ident, con.addr - base_addr, hashes);
     sign.resize(sign_size, '\0');
     write_output_file(path, {file, sign}, true);
 }
@@ -487,4 +1068,4 @@ StringView object_unit_section(StringView o) {
     return o.starts_with(object_magic) ? o.substr(object_magic.size()) : StringView();
 }
 
-}
+} // namespace Ftl::Backend

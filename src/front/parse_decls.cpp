@@ -6206,6 +6206,16 @@ void Parser::top_level() {
         bool saved_std = in_user_std_, in_user_std = false;
         if (!is(Tok::Ident)) {
             bool header = tu_main_lines_ && !in_runtime() && (!in_tu_main(peek().loc()) || in_group_header(peek().loc()));
+            if (header) {
+                const char* f = nullptr;
+                u32 ln = 0;
+                if (diag_line_file(peek().loc().line, &f, &ln) && f) {
+                    StringView sv(f);
+                    if (sv.ends_with(".cpp") || sv.ends_with(".cc") || sv.ends_with(".cxx")
+                        || sv.ends_with(".c++") || sv.ends_with(".c"))
+                        header = false;
+                }
+            }
             u32 found = 0;
             for (u32 k = 1; k < nss_.size() && !found; ++k)
                 if (nss_[k].sym == 0 && nss_[k].parent == cur_ns_ && (cur_ns_ || nss_[k].header == header)) found = k;
@@ -7642,6 +7652,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         g->data().assign(ty->size, 0);
         declare(name, EntryKind::Var, g, 0, loc);
         prog_.globals.push_back(g);
+        if (!in_runtime() && !decl_internal_ && (!cxx() || cur_ns_ == 0) && !ds.is_constexpr)
+            prog_.external_vars.insert(g);
         return g;
     };
     struct DynamicInit {
@@ -7677,6 +7689,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             g->tls = ds.is_tls;
             g->align = u16(max<u32>(g->align, ds.align));
             if (!into) declare(name, EntryKind::Var, g, 0, loc);
+            if (!in_runtime() && !decl_internal_ && (!cxx() || cur_ns_ == 0) && !ds.is_constexpr)
+                prog_.external_vars.insert(g);
         }
         return;
     }

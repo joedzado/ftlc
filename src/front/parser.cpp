@@ -143,6 +143,11 @@ Program Parser::run() {
     }
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
+    if (!prog_.main && parse_setup.shared_lib) {
+        Func* m = internal_func(interner().intern("__ftl_dylib_main"), int_type, {});
+        m->body = block_of({return_of(int_lit(0, int_type, {}), {})}, {});
+        prog_.main = m;
+    }
     if (Func* m = prog_.main; m && (unit_langs_ ? m->c_linkage != 1 : cxx()) && !m->cls && !m->ns
         && m->ty->base->kind != TypeKind::Int)
         fatal(m->loc, "'main' must return 'int'");
@@ -248,6 +253,11 @@ Program Parser::run() {
     }
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
+    if (!prog_.main && parse_setup.shared_lib) {
+        Func* m = internal_func(interner().intern("__ftl_dylib_main"), int_type, {});
+        m->body = block_of({return_of(int_lit(0, int_type, {}), {})}, {});
+        prog_.main = m;
+    }
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
@@ -425,7 +435,7 @@ static void host_name_attr(const LexResult& lx, usize i, StringView a, u32* host
 static u16 fn_attr_bit(StringView n) {
     n = attr_plain_name(n);
     if (n == "noinline") return FnAttr::NoInline;
-    if (n == "weak") return FnAttr::Weak;
+    if (n == "weak" || (target_os_macos && n == "weak_import")) return FnAttr::Weak;
     if (n == "cold") return FnAttr::Cold;
     if (n == "hot") return FnAttr::Hot;
     if (n == "pure") return FnAttr::Pure;

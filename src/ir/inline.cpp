@@ -170,7 +170,8 @@ template <bool Registers> static u32 size_walk(const Function& f, const Vec<u8>&
                 case Op::Call:
                     noreturn |= is_noreturn_call(i), nb += u32(i->ops.size());
                     if (const Function* g = i->callee; (g->attrs & FnAttr::Cold) && g->is_runtime
-                        && (g->name == "__ftl_ubsan" || g->name == "__ftl_fnptr_raw")) [[unlikely]]
+                        && (g->name == "__ftl_ubsan" || g->name == "__ftl_fnptr_raw"
+                            || g->name == "__ftl_fnptr_raw8")) [[unlikely]]
                         noreturn = true;
                     break;
                 default: break;
@@ -2931,9 +2932,17 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    for (const auto& r : m.host_cb_relocs) visit(r.wrapper);
+    for (const auto& [_, w] : m.ftlc_exports_for_obj) visit(w);
   again:
     while (!work.empty()) {
         Function* f = take_back(work);
+#if defined(FTL_OS_MACOS)
+        if (auto dt = m.darwin_export_thunks.find(f); dt != m.darwin_export_thunks.end()) {
+            if (dt->second.target) visit(const_cast<Function*>(dt->second.target));
+            if (dt->second.attach) visit(const_cast<Function*>(dt->second.attach));
+        }
+#endif
         for (Function* g : f->fnptr_table) visit(g);
         if (auto it = pos.find(f); it != pos.end()) {
             for (Function* g : callees[it->second]) visit(g);

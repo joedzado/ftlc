@@ -6,6 +6,10 @@
 
 #include "support/common.h"
 #include "arch/x64/isa_bits.h"
+#if defined(FTL_OS_MACOS)
+#include "os/macos/c_abi.h"
+#include "os/macos/macho_obj.h"
+#endif
 
 namespace Ftl::IR {
 
@@ -202,7 +206,10 @@ struct alignas(64) Inst {
     bool lifetime = false;
     u8 tbaa = 0;
     bool boolean = false;
-    u8 align_log = 0;
+    union {
+        u8 align_log = 0;
+        u8 va_slots;
+    };
     i32 id = -1;
     Block* block = nullptr;
     union {
@@ -528,6 +535,7 @@ struct Function {
     bool never_entered = false;
     bool weak_inline : 1 = false;
     bool no_popcnt : 1 = false;
+    bool is_va : 1 = false;
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
     bool exc_always = false;
@@ -890,8 +898,49 @@ struct Module {
     bool reactor = false;
     bool strip = false;
     u64 max_memory = 0;
+    struct HostCbReloc {
+        i32 global = -1;
+        u32 offset = 0;
+        Function* wrapper = nullptr;
+    };
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
+    UnorderedSet<const Function*> weak_host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    Vec<HostCbReloc> host_cb_relocs;
+    UnorderedMap<i32, Pair<String, String>> host_var_imports;
+    UnorderedSet<i32> weak_var_imports;
+    UnorderedMap<const Function*, String> native_obj_funcs;
+    UnorderedMap<i32, String> native_obj_vars;
+    UnorderedMap<String, Function*> ftlc_exports_for_obj;
+    UnorderedMap<String, i32> ftlc_vars_for_obj;
+    UnorderedMap<String, Pair<String, String>> obj_dylib_imports;
+    UnorderedSet<String> obj_weak_imports;
+    Vec<Pair<i32, String>> host_var_exports;
+    struct ExtFnSlot {
+        String symbol;
+        i32 global = -1;
+        bool weak = false;
+    };
+    Vec<ExtFnSlot> ext_fn_var_slots;
+    UnorderedMap<String, Pair<u32, u32>> dylib_versions;
+    Vec<String> rpaths;
+    bool shared_lib = false;
+    String install_name;
+#if defined(FTL_OS_MACOS)
+    struct DarwinExportThunk {
+        const Function* target = nullptr;
+        const Function* attach = nullptr;
+        Ftl::Macos::CAbiSig sig{};
+    };
+    struct DarwinImportThunk {
+        const Function* target = nullptr;
+        Ftl::Macos::CAbiSig sig{};
+        bool indirect = false;
+    };
+    UnorderedMap<const Function*, DarwinExportThunk> darwin_export_thunks;
+    UnorderedMap<const Function*, DarwinImportThunk> darwin_import_thunks;
+    Unique<Ftl::Macos::NativeObjSet> native_objs;
+#endif
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;
