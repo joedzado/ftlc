@@ -5355,6 +5355,13 @@ Expr* Parser::class_conversion(Expr* e, Type* to, bool direct) {
 }
 
 void Parser::conversion_functions(Type* cls, Vec<Func*>& out, Vec<Func*>& hiders) {
+    if (cls->sd->bases.empty() && cls->sd->using_from.empty() && out.empty() && hiders.empty()) {
+        const auto& convs = method_index(cls->sd)->conversions;
+        out.reserve(convs.size());
+        for (Func* m : convs)
+            if (m->ty && m->ty->base) out.push_back(m);
+        return;
+    }
     usize mark = hiders.size();
     for (const auto& [n, b] : cls->sd->using_from)
         if (interner().name(n).starts_with("operator ")) {
@@ -5363,7 +5370,12 @@ void Parser::conversion_functions(Type* cls, Vec<Func*>& out, Vec<Func*>& hiders
             for (Func* m : fs)
                 if (m->method == n && !contains(out, m)) out.push_back(m), hiders.push_back(m);
         }
-    for (Func* m : method_index(cls->sd)->conversions) {
+    const auto& convs = method_index(cls->sd)->conversions;
+    usize out_before = out.size();
+    bool use_set = out_before > 16 && convs.size() > 8;
+    UnorderedSet<Func*> out_set;
+    if (use_set) out_set.insert(out.begin(), out.end());
+    for (Func* m : convs) {
         if (!m->ty || !m->ty->base) continue;
         bool inst = (m->inst_of != nullptr), hidden = false;
         for (usize i = 0; i < mark && !hidden; ++i)
@@ -5371,7 +5383,8 @@ void Parser::conversion_functions(Type* cls, Vec<Func*>& out, Vec<Func*>& hiders
                 && same_type_cv(hiders[i]->ty->base, m->ty->base)
                 && hiders[i]->ty->base->pcv == m->ty->base->pcv && hiders[i]->ty->base->rref == m->ty->base->rref;
         if (hidden) continue;
-        if (!contains(out, m)) out.push_back(m);
+        if (out_before == 0 || (use_set ? !out_set.contains(m) : !contains(out.begin(), out.begin() + out_before, m)))
+            out.push_back(m);
         hiders.push_back(m);
     }
     for (const BaseSpec& b : cls->sd->bases)

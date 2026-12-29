@@ -764,6 +764,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool link_earlier_unit_instance(Func* f);
     bool link_member_specialization(Func* f);
     Vec<u32> last_named_, earlier_named_;
+    UnorderedMap<TemplateDef*, UnorderedMap<const Func*, String>> func_inst_keys_;
     Vec<NsInfo> nss_{NsInfo{0, 0, false, false, {}}};
     Vec<Pair<u32, u32>> block_usings_;
     struct BlockDefaults {

@@ -2080,10 +2080,21 @@ u32 Parser::last_function_named(u32 name) {
 }
 
 bool Parser::link_earlier_unit_instance(Func* f) {
-    auto key = [](Func* x) {
-        for (const auto& [k, i] : x->inst_of->func_inst)
-            if (i == x) return String(k);
-        return String("?");
+    auto key = [&](Func* x) -> const String& {
+        static const String q("?");
+        TemplateDef* td = x->inst_of;
+        if (td->func_inst.size() > 8) {
+            auto& rev = func_inst_keys_[td];
+            if (rev.size() != td->func_inst.size()) {
+                rev.clear();
+                for (const auto& [k, i] : td->func_inst) rev[i] = k;
+            }
+            if (auto it = rev.find(x); it != rev.end()) return it->second;
+            return q;
+        }
+        for (const auto& [k, i] : td->func_inst)
+            if (i == x) return k;
+        return q;
     };
     Vec<Func*> named;
     for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i])
