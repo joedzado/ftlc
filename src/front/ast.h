@@ -807,6 +807,8 @@ struct Program {
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
     Vec<Pair<Func*, Func*>> callbacks;
+    UnorderedMap<const Func*, const Type*> raw_abi_sigs;
+    UnorderedSet<const Var*> external_vars;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

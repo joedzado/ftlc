@@ -12,6 +12,10 @@
 #include "support/parallel.h"
 
 #include "arch/a64/neon_shifts.h"
+#if defined(FTL_OS_MACOS)
+#define FTL_MACOS_C_ABI_CODEGEN 1
+#include "os/macos/c_abi.h"
+#endif
 
 namespace Ftl::Backend {
 
@@ -4940,10 +4944,17 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         a.ins(br(2));
         return true;
     }
-    if (n == "__ftl_fnptr_raw") {
-        for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
-                      0xAA0503E4u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
-            a.ins(w);
+    if (n == "__ftl_fnptr_raw" || n == "__ftl_fnptr_raw8") {
+        bool raw8 = (n == "__ftl_fnptr_raw8");
+        a.ins(0xF140401Fu); // cmp x0, #0x10000
+        a.ins(b_cond(LO, (raw8 ? 11 : 10) * 4));
+        a.ins(mov_reg(1, 16, 0));
+        for (u32 r = 0; r < 7; ++r) a.ins(mov_reg(1, r, r + 1));
+        if (raw8) a.ins(ldst_uimm(3, 1, false, 7, SP, 0));
+        a.ins(br(16));
+        a.ins(movz(1, 0, 0));
+        a.ins(0x2F00E400u); // movi d0, #0
+        a.ins(ret());
         return true;
     }
     if (n == "__ftl_fnptr_raw_wide") {
@@ -4982,6 +4993,18 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         for (u32 w : {0xAA0303F0u, 0xAA1F03E3u, 0xAA1F03E4u, 0xAA1F03E5u, 0x910003E6u, 0xD61F0200u}) a.ins(w);
         return true;
     }
+#if defined(FTL_OS_MACOS)
+    if (auto it = m.darwin_import_thunks.find(f); it != m.darwin_import_thunks.end()) {
+        A64Abi::emit_darwin_import_thunk(it->second.sig, out, it->second.target, it->second.indirect,
+                                         [&](const Function* callee) { emit_call(out, const_cast<Function*>(callee)); });
+        return true;
+    }
+    if (auto et = m.darwin_export_thunks.find(f); et != m.darwin_export_thunks.end()) {
+        A64Abi::emit_darwin_export_thunk(et->second.sig, out, et->second.target, et->second.attach,
+                                         [&](const Function* callee) { emit_call(out, const_cast<Function*>(callee)); });
+        return true;
+    }
+#endif
     if (!target_os_macos && (n == "__ftl_clone" || n == "__ftl_spawn_clone")) {
         a.ins(mov_reg(1, T0, 5));
         a.ins(mov_reg(1, T1, 3));
@@ -5107,6 +5130,12 @@ void Executable::begin(IR::Module& m) {
         m.globals.push_back(std::move(lse));
     }
     if constexpr (target_os_macos) {
+        if (m.shared_lib) {
+            a.ins(ldstp(false, false, 3, FP, LR, SP, -48));
+            a.ins(mov_sp(FP, SP));
+            a.ins(ldstp(false, false, 2, 19, 20, SP, 16));
+            a.ins(ldst_uimm(3, 0, false, 21, SP, 32));
+        }
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
     } else if (!glibc_bridge) {
         mov_addr(a, s_->entry.data, T0, s_->tcb, false, false);
@@ -5114,8 +5143,10 @@ void Executable::begin(IR::Module& m) {
         a.ins(msr_tpidr(T0));
     }
     if (glibc_bridge) a.ins(mov_reg(1, 21, 0));
-    a.ins(movz(1, FP, 0));
-    a.ins(movz(1, LR, 0));
+    if (!m.shared_lib) {
+        a.ins(movz(1, FP, 0));
+        a.ins(movz(1, LR, 0));
+    }
     if constexpr (!target_os_macos) {
         a.ins(ldst_uimm(3, 1, false, X0, SP, 0));
         a.ins(add_imm(1, 1, SP, 8));
@@ -5149,6 +5180,14 @@ void Executable::begin(IR::Module& m) {
         a.ins(mov_reg(1, 2, 21));
         emit_call(s_->entry, f);
     } else emit_call(s_->entry, m.main);
+    if constexpr (target_os_macos)
+        if (m.shared_lib) {
+            a.ins(ldst_uimm(3, 1, false, 21, SP, 32));
+            a.ins(ldstp(true, false, 2, 19, 20, SP, 16));
+            a.ins(ldstp(true, false, 1, FP, LR, SP, 48));
+            a.ins(ret());
+            return;
+        }
     if (exit_fn) emit_call(s_->entry, exit_fn);
     a.ins(brk0());
 }

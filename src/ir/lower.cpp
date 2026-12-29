@@ -7,6 +7,10 @@
 #include "ir/alias.h"
 #include "ir/passes.h"
 #include "ir/x86_vops.h"
+#if defined(FTL_OS_MACOS)
+#define FTL_MACOS_C_ABI_AST 1
+#include "os/macos/c_abi.h"
+#endif
 
 #include <atomic>
 #include <deque>
@@ -289,7 +293,8 @@ struct LowerShared {
     Vec<NodeInfo> node{};
     Vec<Func*> created{};
     Vec<Pair<Inst*, Func*>> cb_insts{};
-    UnorderedSet<const Func*> ftlc_dispatched{};
+    Vec<Pair<Inst*, Func*>> ext_fn_insts{};
+    UnorderedMap<Func*, Function*> import_shims{};
     std::deque<LoweredRefs> ref_store{};
     UnorderedMap<Function*, Vec<Pair<Inst*, String>>> ub_sites{};
     Atomic<TaskQueue*> helpers{nullptr};
@@ -396,8 +401,12 @@ class Lowerer {
             if (g->own_name && gl.name == "environ") gl.name += '.';
             if (!g->cdata().empty()) gl.data = std::move(g->data());
             gl.size = u32(max<usize>(g->ty->size, gl.data.size()));
+            if constexpr (target_os_macos)
+                if (opts.undefined_vars && g->weak_undef) gl.size = max<u32>(gl.size, 8);
             u32 by_size = gl.size >= 64 ? 64 : gl.size >= 16 ? 16 : 1;
             gl.align = max<u32>(max<u32>(g->ty->align, g->align), by_size);
+            if constexpr (target_os_macos)
+                if (opts.undefined_vars && g->weak_undef) gl.align = max<u32>(gl.align, 8);
             gl.zero = g->crelocs().empty()
                 && (!g->has_init || std::all_of(gl.data.begin(), gl.data.end(), [](u8 b) { return b == 0; }));
             gl.tls = g->tls;
@@ -417,22 +426,12 @@ class Lowerer {
             }
         }
         if (!prog.section_vars.empty()) place_sections(sh, bounds);
-        if constexpr (target_os_macos) {
-            auto scan_expr = [&](auto& self, const Expr* e) -> void {
-                if (!e) return;
-                if ((e->kind == ExprKind::Call || e->kind == ExprKind::FuncRef) && e->fn) sh.ftlc_dispatched.insert(e->fn);
-                for (const Expr* c : {e->a, e->b, e->third()}) self(self, c);
-                for (const Expr* c : e->cargs()) self(self, c);
-            };
-            auto scan_stmt = [&](auto& self, const Stmt* s) -> void {
-                if (!s) return;
-                for (const Expr* e : {s->expr, s->step_expr()}) scan_expr(scan_expr, e);
-                for (const Stmt* c : {s->init, s->body, s->else_stmt()}) self(self, c);
-                for (const Stmt* c : s->clist()) self(self, c);
-            };
-            for (const Func* f : prog.funcs)
-                if (calls_by_id(f) && f->body) scan_stmt(scan_stmt, f->body);
-        }
+        struct GlobalCbInit {
+            i32 global;
+            u32 offset;
+            Func* cb;
+        };
+        Vec<GlobalCbInit> global_cbs;
         LoweredRefs top;
         u64 bodies = 0;
         for (Func* f : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;
@@ -441,6 +440,53 @@ class Lowerer {
             Lowerer l(sh, top);
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
+            if constexpr (target_os_macos) {
+                if (opts.has_dylibs) {
+                    for (Var* g : prog.globals) {
+                        if (!g || g->tls || g->id < 0 || usize(g->id) >= mod.globals.size()) continue;
+                        Global& gl = mod.globals[usize(g->id)];
+                        if (gl.zero || gl.data.size() < 8) continue;
+                        auto has_reloc_at = [&](u32 off) {
+                            for (const auto& r : gl.relocs)
+                                if (r.offset == off) return true;
+                            return false;
+                        };
+                        auto walk_ty = [&](auto& self, const Type* t, u32 off) -> void {
+                            if (!t || off + 8 > gl.data.size()) return;
+                            if (t->kind == TypeKind::Ptr && t->base && t->base->kind == TypeKind::Func && !t->mem_of) {
+                                if (has_reloc_at(off)) return;
+                                i64 val = 0;
+                                std::memcpy(&val, gl.data.data() + off, 8);
+                                if (!val) return;
+                                i64 k = val - prog.first_fn_id;
+                                if (k < 0 || usize(k) >= prog.fn_by_id.size()) return;
+                                Func* cb = prog.fn_by_id[usize(k)];
+                                if (cb && cb->body && can_host_wrap(cb)) {
+                                    l.func_of(cb);
+                                    global_cbs.push_back({g->id, off, cb});
+                                }
+                                return;
+                            }
+                            if (t->kind == TypeKind::Array && t->base && t->count > 0 && t->base->size > 0) {
+                                for (i64 i = 0; i < t->count; ++i) {
+                                    u64 sub = u64(off) + u64(i) * t->base->size;
+                                    if (sub + 8 > gl.data.size()) break;
+                                    self(self, t->base, u32(sub));
+                                }
+                                return;
+                            }
+                            if (t->is_struct() && t->sd && !t->sd->is_union) {
+                                for (const BaseSpec& b : t->sd->bases)
+                                    if (!b.is_virtual && b.ty) self(self, b.ty, off + b.offset);
+                                for (const Field& fd : t->sd->fields)
+                                    if (!fd.bit_width && !fd.in_union && !fd.variant && fd.ty)
+                                        self(self, fd.ty, off + fd.offset);
+                            }
+                        };
+                        walk_ty(walk_ty, g->ty, 0);
+                    }
+                }
+            }
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
@@ -498,29 +544,110 @@ class Lowerer {
             return mod.host_imports.contains(f) || any_of(mod.callbacks, [&](const auto& c) { return c.first == f; });
         };
 #if defined(FTL_OS_MACOS)
-        if (!sh.cb_insts.empty()) {
+        for (auto [raw_f, fty] : prog.raw_abi_sigs)
+            if (raw_f && raw_f->lower_node) {
+                Function* irf = LowerShared::node_of(raw_f).irf;
+                irf->keeps_exc_flag = false;
+                irf->attrs |= FnAttr::NoInline;
+                if (!irf->blocks.empty() && !irf->blocks[0]->insts.empty()) {
+                    Block* b0 = irf->blocks[0];
+                    Inst* bar = irf->new_inst(Op::Syscall, Ty::I64);
+                    bar->imm = asm_imm(AsmOp::Barrier);
+                    usize pos = 0;
+                    while (pos < b0->insts.size() && b0->insts[pos]->op == Op::Arg) ++pos;
+                    b0->insert_at(pos, bar);
+                }
+                mod.darwin_import_thunks[irf] = {nullptr, Ftl::Macos::CAbiAst::from_fnptr_type(fty), true};
+            }
+        if (!sh.import_shims.empty()) {
+            Vec<Pair<Func*, Function*>> ordered_shims;
+            for (auto [ast_fn, shim] : sh.import_shims)
+                if (ast_fn && ast_fn->lower_node && seen[LowerShared::node_of(ast_fn).index])
+                    ordered_shims.push_back({ast_fn, shim});
+            sort(ordered_shims, [](const auto& a, const auto& b) {
+                if (a.second->name != b.second->name) return a.second->name < b.second->name;
+                return LowerShared::node_of(a.first).index < LowerShared::node_of(b.first).index;
+            });
+            for (auto [ast_fn, shim] : ordered_shims) {
+                Function* raw_irf = LowerShared::node_of(ast_fn).irf;
+                mod.funcs.push_back(shim);
+                mod.darwin_import_thunks[shim] = {raw_irf, Ftl::Macos::CAbiAst::from_func(ast_fn), false};
+            }
+        }
+        if (!sh.cb_insts.empty() || !global_cbs.empty()) {
             Function* attach = nullptr;
             for (Function* fn : mod.funcs)
                 if (fn->is_runtime && fn->name == "__ftl_host_attach_if_needed") {
                     attach = fn;
                     break;
                 }
-            UnorderedMap<Func*, i32> cb_slot;
-            for (auto [inst, cb] : sh.cb_insts) {
-                auto [it, fresh] = cb_slot.try_emplace(cb, i32(mod.globals.size()));
+            UnorderedMap<Func*, Function*> cb_wrappers;
+            auto get_wrapper = [&](Func* cb) -> Function* {
+                auto [it, fresh] = cb_wrappers.try_emplace(cb, nullptr);
                 if (fresh) {
-                    Global& gl = mod.globals.emplace_back();
-                    gl.name = "__ftl_cb." + std::to_string(it->second);
-                    gl.data.assign(8, 0);
-                    gl.size = 8;
-                    gl.align = 8;
-                    gl.zero = false;
-                    gl.readonly = false;
-                    Function* w = host_wrapper(LowerShared::node_of(cb).irf, cb->ty, attach);
+                    Function* w = host_wrapper(LowerShared::node_of(cb).irf, attach, cb, &mod);
                     mod.funcs.push_back(w);
-                    mod.host_cb_slots.push_back({it->second, w});
+                    it->second = w;
                 }
-                inst->imm = it->second;
+                return it->second;
+            };
+            Vec<Func*> unique_cbs;
+            UnorderedSet<Func*> seen_cbs;
+            for (auto [_, cb] : sh.cb_insts)
+                if (seen_cbs.insert(cb).second) unique_cbs.push_back(cb);
+            sort(unique_cbs, [](const Func* a, const Func* b) {
+                const auto &na = LowerShared::node_of(a), &nb = LowerShared::node_of(b);
+                if (na.irf->name != nb.irf->name) return na.irf->name < nb.irf->name;
+                return a->loc.line != b->loc.line ? a->loc.line < b->loc.line : a->loc.col < b->loc.col;
+            });
+            UnorderedMap<Func*, i32> cb_slot;
+            for (Func* cb : unique_cbs) {
+                i32 sid = i32(mod.globals.size());
+                cb_slot.emplace(cb, sid);
+                Global& gl = mod.globals.emplace_back();
+                gl.name = "__ftl_cb." + std::to_string(sid);
+                gl.data.assign(8, 0);
+                gl.size = 8;
+                gl.align = 8;
+                gl.zero = false;
+                gl.readonly = false;
+                mod.host_cb_relocs.push_back({sid, 0, get_wrapper(cb)});
+            }
+            for (auto [inst, cb] : sh.cb_insts) inst->imm = cb_slot.at(cb);
+            for (const auto& gc : global_cbs)
+                mod.host_cb_relocs.push_back({gc.global, gc.offset, get_wrapper(gc.cb)});
+        }
+        if (!sh.ext_fn_insts.empty()) {
+            Vec<Func*> unique_efs;
+            UnorderedSet<Func*> seen_efs;
+            for (auto [_, ef] : sh.ext_fn_insts)
+                if (seen_efs.insert(ef).second) unique_efs.push_back(ef);
+            sort(unique_efs, [](const Func* a, const Func* b) {
+                return interner().name(a->name) < interner().name(b->name);
+            });
+            UnorderedMap<Func*, i32> ext_slot;
+            for (Func* ef : unique_efs) {
+                i32 sid = i32(mod.globals.size());
+                ext_slot.emplace(ef, sid);
+                Global& gl = mod.globals.emplace_back();
+                gl.name = "__ftl_extfn." + std::to_string(sid);
+                gl.data.assign(8, 0);
+                gl.size = 8;
+                gl.align = 8;
+                gl.zero = true;
+                gl.readonly = false;
+                mod.ext_fn_var_slots.push_back(
+                    {String(interner().name(ef->name)), sid, (ef->attrs & FnAttr::Weak) != 0}
+                );
+            }
+            for (auto [inst, ef] : sh.ext_fn_insts) inst->imm = ext_slot.at(ef);
+        }
+        if (opts.has_dylibs) {
+            for (auto& [f, g] : prog.weak_addrs) {
+                const Func* t = f;
+                while (t->link) t = t->link;
+                if (!t->body && g && g->id >= 0)
+                    mod.ext_fn_var_slots.push_back({String(interner().name(t->name)), g->id, true});
             }
         }
 #endif
@@ -756,8 +883,12 @@ class Lowerer {
     bool ub_ = false;
     bool in_host_va_call_ = false;
     bool dbg_ = false;
-    static bool can_host_wrap(const Func* f) {
-        if (!f || !f->ty || f->va || f->ty->variadic || (f->cls && !f->is_static)) return false;
+    static bool can_host_wrap_any(const Func* f) {
+        if (!f || !f->ty || !f->body || f->va || f->ty->variadic || (f->cls && !f->is_static)) return false;
+        if (interner().name(f->name).starts_with("main.")) return false;
+#if defined(FTL_OS_MACOS)
+        return Ftl::Macos::CAbiAst::from_func(f).valid;
+#else
         auto scalar8 = [](const Type* t) { return t && t->is_scalar() && t->size <= 8; };
         if (f->ty->base->kind != TypeKind::Void && !scalar8(f->ty->base)) return false;
         int left[2] = {8, 8};
@@ -766,8 +897,10 @@ class Lowerer {
             if (arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8) return false;
         }
         return true;
+#endif
     }
-    Func* const_func_ptr(const Expr* e) const {
+    static bool can_host_wrap(const Func* f) { return f && !f->runtime && can_host_wrap_any(f); }
+    Func* const_any_func_ptr(const Expr* e) const {
         if constexpr (!target_os_macos) return nullptr;
         while (e && e->kind == ExprKind::Cast) e = e->a;
         if (!e || e->kind != ExprKind::Int || !e->ty || e->ty->kind != TypeKind::Ptr || !e->ty->base
@@ -775,8 +908,15 @@ class Lowerer {
             return nullptr;
         i64 k = e->ival - prog_.first_fn_id;
         if (k < 0 || usize(k) >= prog_.fn_by_id.size()) return nullptr;
-        Func* cb = prog_.fn_by_id[usize(k)];
+        return prog_.fn_by_id[usize(k)];
+    }
+    Func* const_func_ptr(const Expr* e) const {
+        Func* cb = const_any_func_ptr(e);
         return cb && cb->body ? cb : nullptr;
+    }
+    Func* const_ext_func_ptr(const Expr* e) const {
+        Func* cb = const_any_func_ptr(e);
+        return cb && !cb->body && !cb->runtime && !(cb->attrs & FnAttr::Weak) ? cb : nullptr;
     }
     Inst* host_cb_addr(Func* cb) {
         func_of(cb);
@@ -789,6 +929,80 @@ class Lowerer {
         v->mem = Ty::I64;
         return v;
     }
+    Inst* host_ext_fn_addr(Func* ef) {
+        Inst* p = emit(Op::GlobalAddr, Ty::I64);
+        {
+            std::unique_lock<Mutex> lk(sh_.mu);
+            sh_.ext_fn_insts.push_back({p, ef});
+        }
+        Inst* v = emit(Op::Load, Ty::I64, {p});
+        v->mem = Ty::I64;
+        return v;
+    }
+#if defined(FTL_OS_MACOS)
+    Function* get_import_shim(Func* fn, Function* raw_irf) {
+        std::unique_lock<Mutex> lk(sh_.mu);
+        auto [it, fresh] = sh_.import_shims.try_emplace(fn, nullptr);
+        if (fresh) {
+            Function* s = arena().make<Function>();
+            s->name = "__ftl_import." + raw_irf->name;
+            s->params = raw_irf->params;
+            if (fn->ty->variadic) {
+                s->params.push_back(Ty::I64);
+                s->params.push_back(Ty::I64);
+            }
+            s->ret_ty = raw_irf->ret_ty;
+            s->ret_bool = raw_irf->ret_bool;
+            s->is_runtime = true;
+            s->attrs |= FnAttr::NoInline;
+            Block* b = s->new_block();
+            for (usize k = 0; k < s->params.size(); ++k) {
+                Inst* arg = s->new_inst(Op::Arg, s->params[k]);
+                arg->imm = i64(k);
+                b->insert_at(k, arg);
+            }
+            Inst* bar = s->new_inst(Op::Syscall, Ty::I64);
+            bar->imm = asm_imm(AsmOp::Barrier);
+            b->insts.push_back(bar);
+            bar->block = b;
+            Inst* ret = s->new_inst(Op::Ret, Ty::None);
+            if (s->ret_ty == Ty::I64) {
+                ret->ops.push_back(bar);
+            } else if (s->ret_ty == Ty::I32) {
+                Inst* tr = s->new_inst(Op::Trunc, Ty::I32);
+                tr->ops.push_back(bar);
+                b->insts.push_back(tr);
+                tr->block = b;
+                ret->ops.push_back(tr);
+            } else if (s->ret_ty == Ty::F64) {
+                Inst* bc = s->new_inst(Op::Bitcast, Ty::F64);
+                bc->ops.push_back(bar);
+                b->insts.push_back(bc);
+                bc->block = b;
+                ret->ops.push_back(bc);
+            } else if (s->ret_ty == Ty::F32) {
+                Inst* tr = s->new_inst(Op::Trunc, Ty::I32);
+                tr->ops.push_back(bar);
+                b->insts.push_back(tr);
+                tr->block = b;
+                Inst* bc = s->new_inst(Op::Bitcast, Ty::F32);
+                bc->ops.push_back(tr);
+                b->insts.push_back(bc);
+                bc->block = b;
+                ret->ops.push_back(bc);
+            } else if (s->ret_ty != Ty::None) {
+                Inst* z = s->new_inst(Op::Const, s->ret_ty);
+                b->insts.push_back(z);
+                z->block = b;
+                ret->ops.push_back(z);
+            }
+            b->insts.push_back(ret);
+            ret->block = b;
+            it->second = s;
+        }
+        return it->second;
+    }
+#endif
     bool dbg_body_ = false;
     u32 dbg_line_ = 0;
     Vec<Pair<i32, u32>> dbg_marks_;
@@ -868,7 +1082,10 @@ class Lowerer {
         irf->in_class = f->in_class || f->constexpr_kind == 2;
         irf->weak_inline = f->inline_out_of_class;
         irf->exc_entry_clear = f->may_throw || f->exc_checks;
-        irf->keeps_exc_flag = !f->may_throw && (f->body || !f->exc_checks);
+        irf->keeps_exc_flag = !f->may_throw && (f->body || !f->exc_checks)
+            && !(f->runtime
+                 && (irf->name == "__ftl_fnptr_raw" || irf->name == "__ftl_fnptr_raw8"
+                     || irf->name.starts_with("__ftl_fnptr_abi.")));
         if (f->dispatcher) irf->dispatch_arg = i8(f->fp_id);
         irf->fnptr_thunk = f->fp_thunk;
         if (f->dispatcher && f->body && !f->body->clist().empty() && f->body->clist()[0]->kind == StmtKind::Switch)
@@ -960,7 +1177,7 @@ class Lowerer {
     }
     Inst* var_addr(const Var* v) {
         if constexpr (target_os_macos)
-            if (v->undefined && !v->weak_undef && opts_.undefined_vars) {
+            if ((v->undefined || v->weak_undef) && opts_.undefined_vars) {
                 Inst* slot = global_addr(v->id);
                 Inst* p = emit(Op::Load, ptr_ty, {slot});
                 p->mem = ptr_ty;
@@ -2844,9 +3061,10 @@ class Lowerer {
     Inst* addr(Expr* e) {
         switch (e->kind) {
             case ExprKind::Var:
-                if (e->var->weak_undef) [[unlikely]]
+                if (e->var->weak_undef && !(target_os_macos && opts_.undefined_vars)) [[unlikely]]
                     return iconst(0, ptr_ty);
-                if (e->var->undefined && !names_statics(e->var->ty)) [[unlikely]]
+                if ((e->var->undefined || (target_os_macos && opts_.undefined_vars && e->var->weak_undef))
+                    && !names_statics(e->var->ty)) [[unlikely]]
                     refs_.undefined.push_back(e->var);
                 return e->var->global ? var_addr(e->var) : var_slot(e->var);
             case ExprKind::Deref: return value(e->a);
@@ -3215,9 +3433,10 @@ class Lowerer {
         switch (e->kind) {
             case ExprKind::Int: {
                 if constexpr (target_os_macos)
-                    if (opts_.has_dylibs)
-                        if (Func* cb = const_func_ptr(e); cb && !sh_.ftlc_dispatched.contains(cb) && can_host_wrap(cb))
-                            return host_cb_addr(cb);
+                    if (opts_.has_dylibs && (!src_ || !src_->runtime)) {
+                        if (Func* cb = const_func_ptr(e); cb && can_host_wrap(cb)) return host_cb_addr(cb);
+                        if (Func* ef = const_ext_func_ptr(e)) return host_ext_fn_addr(ef);
+                    }
                 Ty t = value_ty(e->ty);
                 if constexpr (target_ptr_size == 4)
                     if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
@@ -3353,8 +3572,10 @@ class Lowerer {
                 return v;
             }
             case ExprKind::Cast: {
-                if (in_host_va_call_)
-                    if (Func* cb = const_func_ptr(e->a)) return host_cb_addr(cb);
+                if (in_host_va_call_) {
+                    if (Func* cb = const_func_ptr(e->a); cb && can_host_wrap_any(cb)) return host_cb_addr(cb);
+                    if (Func* ef = const_ext_func_ptr(e->a)) return host_ext_fn_addr(ef);
+                }
                 Inst* v = value(e->a);
                 if (e->ty->kind == TypeKind::Void) return v;
                 if (ub_ && e->a->ty->is_float() && e->ty->is_integer() && san(SanFloatCast)) [[unlikely]]
@@ -3418,8 +3639,8 @@ class Lowerer {
                         return iconst(0, Ty::I64);
                     }
                 if (Inst* v = vector_builtin(e)) return v;
-                if (!e->fn->body && !e->fn->link && !e->fn->ty->base->is_aggregate()
-                    && (e->fn->attrs & FnAttr::Weak)) {
+                if (!(target_os_macos && opts_.has_dylibs) && !e->fn->body && !e->fn->link
+                    && !e->fn->ty->base->is_aggregate() && (e->fn->attrs & FnAttr::Weak)) {
                     for (Expr* a : e->cargs()) value(a);
                     if (e->fn->ty->base->is_float()) return fconst(0);
                     return iconst(0, e->fn->ty->base->kind == TypeKind::Void ? Ty::I64 : abi_ty(e->fn->ty->base));
@@ -3473,12 +3694,34 @@ class Lowerer {
                     }
                 }
                 bool host_call = target_os_macos && !e->fn->body;
+                u8 va_slots = 0;
+                if (e->fn->ty->variadic && !e->fn->body && !args.empty()) {
+                    const Expr* tail = args.back();
+                    if (tail->kind == ExprKind::Comma) tail = tail->b;
+                    while (tail && (tail->kind == ExprKind::Cast || tail->kind == ExprKind::AddrOf))
+                        tail = tail->a;
+                    if (tail && tail->kind == ExprKind::Var && tail->var && tail->var->ty
+                        && tail->var->ty->kind == TypeKind::Array && tail->var->ty->count > 0)
+                        va_slots = u8(std::min<i64>(tail->var->ty->count, 255));
+                }
+                bool use_import_shim = false;
+#if defined(FTL_OS_MACOS)
+                if (host_call && !e->fn->runtime) {
+                    Ftl::Macos::CAbiSig csig = Ftl::Macos::CAbiAst::from_func(e->fn);
+                    if (csig.valid && csig.needs_shim()) {
+                        callee = get_import_shim(e->fn, callee);
+                        use_import_shim = true;
+                    }
+                }
+#endif
                 for (usize ai = 0; ai < args.size(); ++ai) {
                     Expr* a = args[ai];
                     Inst* v = nullptr;
                     if (host_call && early.empty()) {
-                        if (Func* cb = const_func_ptr(a)) {
+                        if (Func* cb = const_func_ptr(a); cb && can_host_wrap_any(cb)) {
                             v = host_cb_addr(cb);
+                        } else if (Func* ef = const_ext_func_ptr(a)) {
+                            v = host_ext_fn_addr(ef);
                         } else if (e->fn->ty->variadic && ai + 1 == args.size()) {
                             bool prev_va = in_host_va_call_;
                             in_host_va_call_ = true;
@@ -3488,6 +3731,8 @@ class Lowerer {
                     }
                     if (!v) v = early.empty() ? value(a) : early[ai];
                     if (atomic_word_struct(a->ty) && a->kind != ExprKind::Call) v = atomic_struct_copy(a->ty, v);
+                    if (use_import_shim && e->fn->ty->variadic && ai + 1 == args.size())
+                        c->ops.push_back(iconst(va_slots, Ty::I64));
                     usize k = c->ops.size();
                     if (k == 0 && checked && callee->reg_ret && !fresh_temporary(a)) {
                         ret_dst = v;
@@ -3509,15 +3754,7 @@ class Lowerer {
                         fatal(e->loc, "'{}' is imported from the host, which cannot receive variadic arguments: pass only "
                               "its fixed parameters", n);
                     }
-                if (e->fn->ty->variadic && !e->fn->body && !args.empty()) {
-                    const Expr* tail = args.back();
-                    if (tail->kind == ExprKind::Comma) tail = tail->b;
-                    while (tail && (tail->kind == ExprKind::Cast || tail->kind == ExprKind::AddrOf))
-                        tail = tail->a;
-                    if (tail && tail->kind == ExprKind::Var && tail->var && tail->var->ty
-                        && tail->var->ty->kind == TypeKind::Array && tail->var->ty->count > 0)
-                        c->va_slots = u8(std::min<i64>(tail->var->ty->count, 255));
-                }
+                if (!use_import_shim) c->va_slots = va_slots;
                 if (ub_ && san(SanNonnull) && !prog_.fn_nonnull.empty()) [[unlikely]]
                     ub_nonnull_args(e, c);
                 c->callee = callee;

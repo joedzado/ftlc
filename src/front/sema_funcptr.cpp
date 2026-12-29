@@ -2,6 +2,10 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#if defined(FTL_OS_MACOS)
+#define FTL_MACOS_C_ABI_AST 1
+#include "os/macos/c_abi.h"
+#endif
 
 namespace Ftl {
 
@@ -1679,9 +1683,10 @@ Stmt* Parser::fp_raw_test(Func* raw, Func* in, Type* rt, SrcLoc loc, const Var* 
     Stmt* s = mk_stmt(StmtKind::If, loc);
     s->expr = bin(ExprKind::Ge, int_type, cast(var_node(in->params[in->fp_id], long_type, loc), ulong_type),
                   int_lit(0x10000, ulong_type, loc));
-    Expr* c = fp_raw_call(raw, in, rt, loc, skip);
+    bool sret = rt->is_aggregate();
+    Expr* c = fp_raw_call(raw, in, sret ? void_type : rt, loc, skip);
     Stmt* r = mk_stmt(StmtKind::Return, loc);
-    if (rt->kind == TypeKind::Void) s->body = block_of({expr_stmt(c, loc), r}, loc);
+    if (rt->kind == TypeKind::Void || sret) s->body = block_of({expr_stmt(c, loc), r}, loc);
     else r->expr = c, s->body = r;
     return s;
 }
@@ -1940,7 +1945,7 @@ bool Parser::build_fn_dispatchers() {
             return upcast(v, cls);
         };
         auto& cls = wrapper_users_[info.wrapper ? wrap_key(info.fty) : sk];
-        bool from_data = asm_code_addrs_ || loads_libraries() || fp_raw_.contains(sk);
+        bool from_data = target_os_macos || asm_code_addrs_ || loads_libraries() || fp_raw_.contains(sk);
         bool data_other = data_in && any_of(fp_data_fns_, [&](Func* f) { return vt_key(visible_func_type(f)) != sk; });
         usize to_wide = open ? !fp_wide_fns_.empty() : data_other ? 2 + fp_data_fns_.size() : 0;
         if (info.built_fns == fns.size() && info.built_cls == cls.size() && info.built_raw == from_data
@@ -2047,12 +2052,41 @@ bool Parser::build_fn_dispatchers() {
                 raw &= word(p);
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
-            if (raw && from_data) raw_fn = foreign_call(info.fty);
-            raw &= ints <= 5 && floats <= 8;
+            if constexpr (target_os_macos) {
+                Ftl::Macos::CAbiSig sig = Ftl::Macos::CAbiAst::from_fnptr_type(info.fty);
+                raw &= sig.valid && !sig.needs_shim() && ints <= 8 && floats <= 8;
+                if (raw && from_data)
+                    raw_fn = runtime_func(ints <= 7 ? "__ftl_fnptr_raw" : "__ftl_fnptr_raw8");
+            } else {
+                if (raw && from_data) raw_fn = foreign_call(info.fty);
+                raw &= ints <= 5 && floats <= 8;
+            }
             i64 span = 0;
             for (Func* f : *all) span = max(span, func_ids_[f]);
             table = raw && !info.wrapper && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
         }
+#if defined(FTL_OS_MACOS)
+        if (!raw_fn && from_data && !info.wrapper && !info.fty->variadic && info.fty->base->kind != TypeKind::Ref) {
+            Ftl::Macos::CAbiSig sig = Ftl::Macos::CAbiAst::from_fnptr_type(info.fty);
+            if (sig.valid) {
+                Vec<Type*> rps{d->params[d->fp_id]->ty};
+                for (usize i = 0; i < d->params.size(); ++i)
+                    if (i != d->fp_id) rps.push_back(d->params[i]->ty);
+                Type* rret = sret ? void_type : info.fty->base;
+                raw_fn = internal_func(
+                    interner().intern("__ftl_fnptr_abi." + std::to_string(prog_.funcs.size())), rret, std::move(rps)
+                );
+                raw_fn->runtime = true;
+                raw_fn->attrs |= FnAttr::NoInline;
+                Override in_raw(fn_, raw_fn);
+                Stmt* rb = mk_stmt(StmtKind::Block, loc);
+                if (rret->kind != TypeKind::Void)
+                    rb->list().push_back(return_of(cast(int_lit(0, int_type, loc), rret), loc));
+                raw_fn->body = rb;
+                prog_.raw_abi_sigs[raw_fn] = info.fty;
+            }
+        }
+#endif
         d->rare.own().fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };
         auto other_type = [&](Func* f) {
@@ -2106,8 +2140,14 @@ bool Parser::build_fn_dispatchers() {
                 null->body = expr_stmt(call_func(runtime_func("__ftl_null_call"), {}, loc), loc);
                 to->list().push_back(null);
             }
-            if (raw_fn && !wide && !info.wrapper && !target_os_windows)
+            if (raw_fn && !wide && !info.wrapper && !target_os_windows) {
+                if (sret) {
+                    to->list().push_back(expr_stmt(fp_raw_call(raw_fn, fn_, void_type, loc), loc));
+                    to->list().push_back(mk_stmt(StmtKind::Return, loc));
+                    return;
+                }
                 return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
+            }
             if (!info.wrapper) real_address(to);
             if (wide) {
                 Vec<Expr*> a;

@@ -52,7 +52,7 @@ void Parser::finish_gates() {
         auto it = runtime_.find("__ftl_thread_create");
         bool threads = it != runtime_.end() && it->second->body;
         if constexpr (target_os_macos) {
-            if (!func_by_id_.empty() || !prog_.host_names.empty()) {
+            if (!func_by_id_.empty() || !prog_.host_names.empty() || parse_setup.shared_lib) {
                 for (const char* rn : {"__ftl_host_attach_if_needed", "__ftl_foreign_detach"})
                     if (Func* af = runtime_func(rn)) {
                         if (!af->body && !af->queued) {
