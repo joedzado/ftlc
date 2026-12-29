@@ -679,7 +679,18 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     };
 
     u64 post_addr = (text_addr + total_text_size + 15) & ~u64{15};
-    usize post_size = post_veneer_fns.size() * 12;
+    usize nobj_branch_cap = 0;
+    if (nobjs && !nobjs->empty() && img.code_size + native_text_est >= kBranchLimit) {
+        for (const auto& obj : nobjs->objects)
+            for (const auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::Text)
+                    for (const auto& rel : sec.relocs)
+                        if (rel.type == 2) ++nobj_branch_cap;
+    }
+    Vec<u64> nobj_post_veneers;
+    UnorderedMap<u64, u64> nobj_post_veneer_map;
+    u64 nobj_post_addr = post_addr + post_veneer_fns.size() * 12;
+    usize post_size = (post_veneer_fns.size() + nobj_branch_cap) * 12;
     u64 stubs = (post_addr + post_size + 15) & ~u64{15};
     Bytes ro{stubs + n_func_imports * stub_size};
     UnorderedMap<StringView, u64> pooled;
@@ -1050,6 +1061,16 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                             u32 w = 0;
                             std::memcpy(&w, at, 4);
                             i64 off = i64(dest - pc);
+                            if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) {
+                                if (nobj_branch_cap > 0) {
+                                    auto [vit, fresh] = nobj_post_veneer_map.try_emplace(dest, 0);
+                                    if (fresh) {
+                                        vit->second = nobj_post_addr + nobj_post_veneers.size() * 12;
+                                        nobj_post_veneers.push_back(dest);
+                                    }
+                                    off = i64(vit->second - pc);
+                                }
+                            }
                             if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) fatal("text too large for a64 branches");
                             w = (w & 0xFC000000u) | (u32(off >> 2) & 0x03FFFFFFu);
                             std::memcpy(at, &w, 4);
@@ -1232,10 +1253,12 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                 if (sec.kind == Ftl::Macos::ObjSecKind::Text && !sec.bytes.empty())
                     put_at(off_of(sec.final_addr), sec.bytes.data(), sec.bytes.size());
     }
-    if (!post_veneer_fns.empty()) {
+    if (!post_veneer_fns.empty() || !nobj_post_veneers.empty()) {
         if (off_of(post_addr) > file.size()) file.append(off_of(post_addr) - file.size(), '\0');
         for (usize k = 0; k < post_veneer_fns.size(); ++k)
             emit_veneer(post_addr + k * 12, resolve_fn_target(post_veneer_fns[k]));
+        for (usize k = 0; k < nobj_post_veneers.size(); ++k)
+            emit_veneer(nobj_post_addr + k * 12, nobj_post_veneers[k]);
     }
     file.append(off_of(stubs) - file.size(), '\0');
     for (usize k = 0; k < n_func_imports; ++k) {
