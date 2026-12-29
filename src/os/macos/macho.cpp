@@ -183,8 +183,40 @@ usize text_start(const LinkImage& img) { return (headers_size + img.code_align -
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u64 base_addr = m.shared_lib ? 0 : exe_image_base;
+<<<<<<< HEAD
     usize text_off = text_start(img);
+=======
+    usize native_text_est = 0;
+    if (m.native_objs && !m.native_objs->empty()) {
+        for (const auto& obj : m.native_objs->objects)
+            for (const auto& sec : obj->sections)
+                if (sec.kind == Ftl::Macos::ObjSecKind::Text) native_text_est += usize(sec.size) + 16;
+    }
+    Vec<const IR::Function*> pre_veneer_fns, post_veneer_fns;
+    UnorderedMap<const IR::Function*, usize> pre_veneer_idx, post_veneer_idx;
+    constexpr u64 kBranchLimit = 120ull << 20;
+    constexpr u64 kLowSplit = 124ull << 20;
+    if (img.code_size + native_text_est >= kBranchLimit) {
+        for (const Reloc& r : img.relocs) {
+            if (r.kind != RelocKind::A64Call26 || !r.func) continue;
+            bool far = m.native_obj_funcs.contains(r.func) || r.func->text_pos < 0
+                || std::llabs(i64(r.func->text_pos) - i64(r.at)) >= i64(kBranchLimit);
+            if (!far) continue;
+            if (r.at < kLowSplit) {
+                if (pre_veneer_idx.try_emplace(r.func, pre_veneer_fns.size()).second)
+                    pre_veneer_fns.push_back(r.func);
+            } else {
+                if (post_veneer_idx.try_emplace(r.func, post_veneer_fns.size()).second)
+                    post_veneer_fns.push_back(r.func);
+            }
+        }
+    }
+    usize pre_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
+    usize pre_size = pre_veneer_fns.size() * 12;
+    usize text_off = pre_size ? ((pre_off + pre_size + img.code_align - 1) & ~usize(img.code_align - 1)) : pre_off;
+>>>>>>> 7973684 (a64-macos: emit pre/post-text ARM64 long-branch veneers for >128MB __text binaries)
     u64 text_addr = base_addr + text_off;
+    u64 pre_addr = base_addr + pre_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     Vec<i32> work;
     auto live = [&](bool is_string, i32 k) {
@@ -350,7 +382,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         }
     };
 
-    u64 stubs = (text_addr + total_text_size + 15) & ~u64{15};
+    u64 post_addr = (text_addr + total_text_size + 15) & ~u64{15};
+    usize post_size = post_veneer_fns.size() * 12;
+    u64 stubs = (post_addr + post_size + 15) & ~u64{15};
     Bytes ro{stubs + n_func_imports * stub_size};
     UnorderedMap<StringView, u64> pooled;
     for (usize i = 0; i < m.strings.size(); ++i) {
@@ -787,6 +821,15 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     sort(pointers);
     pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
 
+    auto resolve_fn_target = [&](const IR::Function* fn) -> u64 {
+        if (auto nit = m.native_obj_funcs.find(fn); nit != m.native_obj_funcs.end())
+            return resolve_named_obj_sym(nit->second);
+        if (auto it = import_index.find(fn); it != import_index.end())
+            return stubs + it->second * stub_size;
+        if (fn->text_pos >= 0) return text_addr + u64(fn->text_pos);
+        return 0;
+    };
+
     for (const Reloc& r : img.relocs) {
         u8* at = img.code + r.at;
         u64 pc = text_addr + r.at;
@@ -795,15 +838,23 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             : (r.is_string ? str_addr : glob_addr)[r.index] + u64(r.addend);
         switch (r.kind) {
             case RelocKind::A64Call26: {
-                if (auto nit = m.native_obj_funcs.find(r.func); nit != m.native_obj_funcs.end())
-                    addr = resolve_named_obj_sym(nit->second);
-                else if (auto it = import_index.find(r.func); it != import_index.end())
-                    addr = stubs + it->second * stub_size;
-                else if (r.func->text_pos >= 0) addr = text_addr + u64(r.func->text_pos);
-                else if (r.func->undefined) break;
-                else fatal("internal: call to unemitted function '{}'", r.func->name);
+                if (r.func->undefined && !m.native_obj_funcs.contains(r.func) && !import_index.contains(r.func)) break;
+                addr = resolve_fn_target(r.func);
+                if (!addr) fatal("internal: call to unemitted function '{}'", r.func->name);
                 i64 off = i64(addr - pc);
-                if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) fatal("text too large for a64 branches");
+                if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) {
+                    if (r.at < kLowSplit) {
+                        auto vit = pre_veneer_idx.find(r.func);
+                        if (vit != pre_veneer_idx.end()) off = i64(pre_addr + vit->second * 12 - pc);
+                    } else {
+                        auto vit = post_veneer_idx.find(r.func);
+                        if (vit != post_veneer_idx.end()) off = i64(post_addr + vit->second * 12 - pc);
+                    }
+                }
+                if (off >= (i64{1} << 27) || off < -(i64{1} << 27))
+                    fatal("text too large for a64 branches (code=%llu pre=%llu post=%llu at=%llu off=%lld)",
+                          (unsigned long long)img.code_size, (unsigned long long)pre_size,
+                          (unsigned long long)post_size, (unsigned long long)r.at, (long long)off);
                 patch(at, u32(off >> 2) & 0x3FFFFFF);
                 break;
             }
@@ -835,8 +886,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
          .size = con.addr - base_addr,
          .prot = 5}
     );
+    usize text_sec_size = (post_size ? (off_of(post_addr) + post_size - pre_off) : (text_off - pre_off + total_text_size));
     segs.back().sections = {
-        {"__text", text_addr, total_text_size, text_off, u32(std::countr_zero(max_text_align)), 0x80000400},
+        {"__text", pre_addr, text_sec_size, pre_off, u32(std::countr_zero(max_text_align)), 0x80000400},
         {"__stubs", stubs, ro.addr - stubs, off_of(stubs), 2, 0x80000400},
         {"__const", ro.addr, ro.data.size(), off_of(ro.addr)}
     };
@@ -865,7 +917,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     u64 vm_end = round_page(bss);
     String file;
     file.reserve(segs.back().off + segs.back().size + (1 << 16));
-    file.append(text_off, '\0');
+    file.append(pre_off, '\0');
+    auto emit_veneer = [&](u64 vaddr, u64 target) {
+        u32 w[3] = {0x90000010, 0x91000210 | u32(target & 0xFFF) << 10, 0xD61F0200};
+        adrp(reinterpret_cast<u8*>(w), vaddr, target);
+        file.append(reinterpret_cast<const char*>(w), sizeof w);
+    };
+    for (usize k = 0; k < pre_veneer_fns.size(); ++k)
+        emit_veneer(pre_addr + k * 12, resolve_fn_target(pre_veneer_fns[k]));
     auto put_at = [&](u64 off, const void* p, usize n) {
         if (off > file.size()) file.append(off - file.size(), '\0');
         if (n > 0) file.append(static_cast<const char*>(p), n);
@@ -876,6 +935,11 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             for (const auto& sec : obj->sections)
                 if (sec.kind == Ftl::Macos::ObjSecKind::Text && !sec.bytes.empty())
                     put_at(off_of(sec.final_addr), sec.bytes.data(), sec.bytes.size());
+    }
+    if (!post_veneer_fns.empty()) {
+        if (off_of(post_addr) > file.size()) file.append(off_of(post_addr) - file.size(), '\0');
+        for (usize k = 0; k < post_veneer_fns.size(); ++k)
+            emit_veneer(post_addr + k * 12, resolve_fn_target(post_veneer_fns[k]));
     }
     file.append(off_of(stubs) - file.size(), '\0');
     for (usize k = 0; k < n_func_imports; ++k) {
