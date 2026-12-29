@@ -2372,6 +2372,9 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     : caller_cap;
                 if (grown_only && in_loop.contains(c) && !g->is_runtime)
                     cap = max(cap, min(caller_cap + once_grown, loop_caller_cap));
+                bool loop_callee = size >= 400 && gs >= 40 && !g->always_inline && has_cycle(*g);
+                if (loop_callee)
+                    cap = min(cap, 400u);
                 if ((g->attrs & FnAttr::Cold) && gs > always_inline_cost && !g->always_inline) {
                     if (Facts::on && !vector_only) [[unlikely]] Facts::not_inlined(*f, *g, c, "callee is cold");
                     continue;
@@ -2397,7 +2400,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                         Facts::not_inlined(*f, *g, c, "its target(...) code would move into a caller without that target");
                     continue;
                 }
-                bool vector =gs <= vector_limit && size < 2 * caller_cap
+                bool vector = gs <= vector_limit && size < (loop_callee ? cap : 2 * caller_cap)
                     && vector_code(g, f->is_runtime || in_loop.contains(c))
                     && !(recursive[id(f)] && loopy[gi]);
                 u32 live_f = 0;
