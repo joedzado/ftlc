@@ -270,11 +270,17 @@ void write_macho_object(const char* path, LinkImage& img, IR::Module& m) {
     sec_dconst.size = sec_dconst.bytes.size();
     sec_data.size = sec_data.bytes.size();
 
-    ObjSecOut* all_secs[5] = {&sec_text, &sec_const, &sec_dconst, &sec_data, &sec_bss};
-    u8 sec_idx[6] = {};
+    ObjSecOut sec_mod_init{"__mod_init_func", "__DATA_CONST", 3, 0x9u, false};
+    if (m.shared_lib && sec_text.size > 0) {
+        sec_mod_init.bytes.assign(8, 0);
+        sec_mod_init.size = 8;
+    }
+
+    ObjSecOut* all_secs[6] = {&sec_text, &sec_const, &sec_dconst, &sec_data, &sec_bss, &sec_mod_init};
+    u8 sec_idx[7] = {};
     Vec<ObjSecOut*> out_secs;
     u64 vm_cur = 0;
-    for (u8 k = 0; k < 5; ++k) {
+    for (u8 k = 0; k < 6; ++k) {
         if (all_secs[k]->size == 0) continue;
         vm_cur = align_up(vm_cur, u64{1} << all_secs[k]->align_log2);
         all_secs[k]->orig_addr = vm_cur;
@@ -413,6 +419,10 @@ void write_macho_object(const char* path, LinkImage& img, IR::Module& m) {
         u64 z = 0;
         std::memcpy(sec.bytes.data() + off, &z, 8);
         put_reloc(sec, u32(off), sym_for_func(cb.wrapper), 0, 3, 1, 0);
+    }
+    if (sec_mod_init.size > 0 && sec_idx[SecText]) {
+        u32 init_sym = add_sym("L.init", 0x0eu, sec_idx[SecText], 0, sec_text.orig_addr);
+        put_reloc(sec_mod_init, 0, init_sym, 0, 3, 1, 0);
     }
 
     u32 seg_cmd_size = u32(72 + 80 * out_secs.size());

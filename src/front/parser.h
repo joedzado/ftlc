@@ -23,6 +23,7 @@ struct ParseSetup {
     bool main_optional = false;
     bool shared_lib = false;
     int extra_rt_pipe_fd = -1;
+    Vec<String> extra_rt_syms;
 };
 extern ParseSetup parse_setup;
 

@@ -997,7 +997,7 @@ Options parse_args(int argc, char** argv) {
             o.install_name = argv[++i];
         } else if (Ftl::target_os_macos && a == "-dynamiclib") {
             o.shared_lib = true;
-        } else if (Ftl::target_os_macos && a == "--internal-macho-obj") {
+        } else if (Ftl::target_os_macos && (a == "--internal-macho-obj" || a == "--macho-obj")) {
             o.emit_macho_obj = true;
             o.shared_lib = true;
         } else if (Ftl::target_os_macos && a.starts_with("--internal-rt-pipe=")) {
@@ -3470,9 +3470,29 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     parse_setup.shared_lib = !object && !opt.assembly && opt.shared_lib;
     parse_setup.extra_rt_pipe_fd = opt.c_child_pipe_fd;
     opt.c_child_pipe_fd = -1;
+    parse_setup.extra_rt_syms.clear();
+#if defined(FTL_OS_MACOS)
+    if (!opt.native_obj_inputs.empty() && !opt.assembly && !object) {
+        Ftl::Macos::NativeObjSet pre_objs;
+        for (const auto& [opath, is_arch] : opt.native_obj_inputs) {
+            if (is_arch) continue;
+            String bytes = read_file(opath.c_str()), err;
+            if (!pre_objs.add_file(opath, bytes, false, err)) continue;
+        }
+        StringSet seen_rt;
+        for (const auto& obj : pre_objs.objects)
+            for (const auto& s : obj->symbols)
+                if ((s.type & 0xe0u) == 0 && s.is_undef() && s.name.starts_with('_')
+                    && !pre_objs.defined.contains(s.name)) {
+                    String cname = s.name.substr(1);
+                    if (seen_rt.insert(cname).second) parse_setup.extra_rt_syms.push_back(std::move(cname));
+                }
+    }
+#endif
     Program prog = parse(lx, user_start, cxx);
     parse_setup.shared_lib = false;
     parse_setup.extra_rt_pipe_fd = -1;
+    parse_setup.extra_rt_syms.clear();
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3567,9 +3587,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if ((s.type & 0xe0u) == 0 && s.is_undef() && s.name.starts_with('_'))
                     eager_undefs.insert(s.name.substr(1));
         if (!eager_undefs.empty()) {
+            bool has_rt_objs = !opt.c_child_obj_path.empty() || !opt.native_obj_inputs.empty();
             for (Func* f : prog.funcs) {
                 if (!f->body || (f->attrs & Ftl::FnAttr::Internal)) continue;
-                if (f->runtime && !f->user_def && opt.c_child_obj_path.empty()) continue;
+                if (f->runtime && !f->user_def && !has_rt_objs) continue;
                 if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
                 StringView n = interner().name(f->name);
                 if (f->extern_c)
@@ -3901,11 +3922,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 attach = fn;
                 break;
             }
+        bool has_rt_objs = !opt.c_child_obj_path.empty() || !opt.native_obj_inputs.empty();
         UnorderedMap<String, Func*> ftlc_c_funcs;
         for (Func* f : prog.funcs) {
             if (!f->body || !f->lower_node || (f->attrs & Ftl::FnAttr::Internal))
                 continue;
-            if (f->runtime && !f->user_def && opt.c_child_obj_path.empty()) continue;
+            if (f->runtime && !f->user_def && !has_rt_objs) continue;
             if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
             StringView n = interner().name(f->name);
             if (f->extern_c)
@@ -3918,8 +3940,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 continue;
             StringView gn = interner().name(g->name);
             bool is_rt = gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ" || gn.starts_with("__ftl_");
-            if (opt.c_child_obj_path.empty() && !prog.external_vars.contains(g)) continue;
-            if (!opt.c_child_obj_path.empty() && !is_rt && !prog.external_vars.contains(g)) continue;
+            if (!has_rt_objs && !prog.external_vars.contains(g)) continue;
+            if (has_rt_objs && !is_rt && !prog.external_vars.contains(g)) continue;
             if (gn.empty() || (!is_rt && gn.starts_with("__")) || gn.find_first_of(".<> :") != StringView::npos) continue;
             ftlc_c_vars.try_emplace("_" + String(gn), g->id);
         }
@@ -3930,7 +3952,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (mod.ftlc_exports_for_obj.contains(s.name) || mod.ftlc_vars_for_obj.contains(s.name)
                     || mod.obj_dylib_imports.contains(s.name))
                     continue;
-                if (!opt.c_child_obj_path.empty() && s.name == "___ftl_errno_loc") {
+                if (has_rt_objs && s.name == "___ftl_errno_loc") {
                     i32 errno_g = -1;
                     for (usize gi = 0; gi < mod.globals.size(); ++gi)
                         if (mod.globals[gi].tls && mod.globals[gi].name == "errno") {
@@ -3965,7 +3987,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                             break;
                         }
                     if (target_irf) {
-                        if (!opt.c_child_obj_path.empty() && f->runtime) {
+                        if (has_rt_objs && f->runtime) {
                             mod.ftlc_exports_for_obj[s.name] = target_irf;
                         } else {
                             IR::Function* w = IR::host_wrapper(target_irf, attach, f, &mod);
@@ -3993,6 +4015,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         }
         mod.native_objs = std::move(native_objs);
+    }
+    if (opt.emit_macho_obj) {
+        for (const auto& [v, _] : undefined_vars)
+            mod.host_var_imports[v->id] = {"", String(interner().name(v->name))};
+        undefined_vars.clear();
+        undefined_uses.clear();
     }
     if (!undefined_vars.empty()) IR::report_undefined_vars_list(undefined_vars);
 #endif
