@@ -805,8 +805,65 @@ void __ftl_host_init(char* tcb, int argc, char** argv) {
   }
 }
 __attribute__((noinline)) void __ftl_host_thread(struct __ftl_thread* t) {
-  __darwin_pthread_setspecific(__ftl_tls_key, (char*)(((long)t - 64) & -__ftl_tls_info[3]));
+  if (__darwin_pthread_setspecific(__ftl_tls_key, (char*)(((long)t - 64) & -__ftl_tls_info[3]))) __darwin__exit(134);
   __FTL_CAS4(&t->tid, -1, (int)__darwin_pthread_mach_thread_np(__darwin_pthread_self()));
+}
+static unsigned long __ftl_foreign_key;
+static int __ftl_foreign_state;
+__attribute__((noinline)) void __ftl_foreign_detach(void* p) {
+  struct __ftl_thread* t = (struct __ftl_thread*)p;
+  if (!t) return;
+  __ftl_host_thread(t);
+  __ftl_tls_fini();
+  __ftl_tls_dtors();
+  if (__ftl_exit_notes_run) __ftl_exit_notes_run();
+  __ftl_free_later(0);
+  if (__ftl_alloca_base) __darwin_munmap(__ftl_alloca_base, (unsigned long)__ftl_alloca_cap);
+  __ftl_owner_exit();
+  __ftl_spare_put_all_at_exit();
+  for (int k = 0; k < 2; k++)
+    if (__ftl_big_cache[k])
+      __darwin_munmap(__ftl_big_cache[k] - 16, (unsigned long)(__ftl_big_size(__ftl_big_cache[k]) + 16));
+  __darwin_pthread_setspecific(__ftl_tls_key, 0);
+  __darwin_munmap(t->map, (unsigned long)t->map_size);
+}
+__attribute__((noinline)) static void __ftl_host_attach(void) {
+  long tls = __ftl_tls_info[1], align = __ftl_tls_info[3], init = __ftl_tls_info[4];
+  long size = (tls + align + 128 + 16383) & -16384L;
+  char* map = (char*)__darwin_mmap(0, (unsigned long)size, 3, 0x1002, -1, 0);
+  if ((long)map == -1) __darwin__exit(134);
+  struct __ftl_thread* t = (struct __ftl_thread*)(map + size - 64);
+  char* tcb = (char*)(((long)t - 64) & -align);
+  *(char**)tcb = tcb;
+  if (init) {
+    const char* src = (const char*)__ftl_tls_info[0] + tls - init;
+    char* dst = tcb - init;
+    for (long k = 0; k < init; ++k) dst[k] = src[k];
+  }
+  t->map = map, t->map_size = size, t->detached = 1, t->tid = -1;
+  __ftl_host_thread(t);
+  if (!__FTL_LOAD4(&__ftl_threaded)) {
+    __FTL_OSB(1);
+    __ftl_sin_share();
+    __FTL_STORE4(&__ftl_threaded, 1);
+  }
+  __ftl_self_thread = t;
+  __ftl_tid = t->tid;
+  __ftl_tls_init();
+  if (__FTL_LOADP(&__ftl_dead_owners)) __ftl_me_get();
+  if (__FTL_LOAD4(&__ftl_foreign_state) != 2) {
+    if (__FTL_CAS4(&__ftl_foreign_state, 0, 1) == 0) {
+      if (__darwin_pthread_key_create(&__ftl_foreign_key, __ftl_foreign_detach)) __darwin__exit(134);
+      __FTL_STORE4(&__ftl_foreign_state, 2);
+    } else {
+      while (__FTL_LOAD4(&__ftl_foreign_state) != 2) __darwin_sched_yield();
+    }
+  }
+  if (__darwin_pthread_setspecific(__ftl_foreign_key, t)) __darwin__exit(134);
+}
+__attribute__((noinline)) void __ftl_host_attach_if_needed(void) {
+  if (__darwin_pthread_getspecific(__ftl_tls_key)) return;
+  __ftl_host_attach();
 }
 __attribute__((noinline)) long __ftl_clone(long stack, char*, int* ptid, int*, char*, struct __ftl_thread* t) {
   long attr[8], th;

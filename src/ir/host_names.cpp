@@ -8,11 +8,12 @@ namespace Ftl::IR {
 
 static bool narrow_pointer(const Type* t) { return target_ptr_size == 4 && t->kind == TypeKind::Ptr; }
 
-Function* host_wrapper(Function* f, const Type* ft = nullptr) {
+Function* host_wrapper(Function* f, const Type* ft = nullptr, Function* attach = nullptr) {
     Function* w = arena().make<Function>();
     w->name = "__ftl_export." + f->name;
     w->params = f->params, w->ret_ty = f->ret_ty, w->ret_bool = f->ret_bool;
     IRBuilder b(*w, w->new_block());
+    if (attach && !f->is_runtime) b.make(Op::Call, Ty::None)->callee = attach;
     Vec<Inst*> args;
     for (usize k = 0; k < f->params.size(); ++k) {
         bool narrow = arch_info.arch == Arch::A64
@@ -68,7 +69,14 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
             if (narrow_pointer(f->ty->base)) irf->ret_ty = Ty::I32;
         }
         if (f->body && names[2]) {
-            Function* w = host_wrapper(irf, f->ty);
+            Function* attach = nullptr;
+            if constexpr (target_os_macos)
+                for (Function* fn : mod.funcs)
+                    if (fn->is_runtime && fn->name == "__ftl_host_attach_if_needed") {
+                        attach = fn;
+                        break;
+                    }
+            Function* w = host_wrapper(irf, f->ty, attach);
             mod.funcs.push_back(w);
             mod.host_exports.push_back({w, text(names[2])});
         }

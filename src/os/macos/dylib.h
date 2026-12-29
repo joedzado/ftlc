@@ -6,21 +6,51 @@
 #include "support/containers.h"
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 namespace Ftl::Macos {
 
-struct DylibExports {
-    // Maps un-underscored C symbol name -> Mach-O install name (first-seen wins).
-    UnorderedMap<String, String> sym_to_lib;
+struct DylibId {
+    String name;
+    u32 current_ver = 0x10000;
+    u32 compat_ver = 0x10000;
+};
 
-    bool load(StringView path, String& err) {
-        String data = read_file(String(path).c_str());
+struct DylibFile {
+    String path;
+    String data;
+    DylibId id;
+    usize provider = 0;
+    StringView slice;
+    StringView trie;
+    StringView pending_tbd;
+    Vec<String> reexports;
+    u32 symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
+    bool symtab_loaded = false;
+    StringSet symbols; // raw Mach-O symbol names (with leading '_')
+
+    bool load(StringView file_path, usize prov, String& err) {
+        path = String(file_path);
+        provider = prov;
+        data = read_file(path.c_str());
         if (data.empty()) {
-            err = "cannot read '" + String(path) + "'";
+            err = "cannot read '" + path + "'";
             return false;
         }
-        if (path.ends_with(".tbd")) return parse_tbd(data, path, err);
-        return parse_macho(data, path, err);
+        if (file_path.ends_with(".tbd")) return parse_tbd_header(err);
+        return parse_macho(err);
+    }
+
+    // Queries raw Mach-O symbol name (e.g. "_curl_easy_init").
+    bool has(StringView raw_sym, const StringSet& needed) {
+        if (!pending_tbd.empty()) {
+            StringView rest = pending_tbd;
+            pending_tbd = {};
+            parse_tbd_exports(rest, needed);
+        }
+        if (!trie.empty()) return probe_trie(raw_sym);
+        if (!symtab_loaded && nsyms > 0) load_symtab(needed);
+        return symbols.contains(String(raw_sym));
     }
 
    private:
@@ -36,56 +66,70 @@ struct DylibExports {
         return std::byteswap(v);
     }
 
-    static bool read_uleb(const u8* base, usize size, usize& pos, u64& out) {
+    static bool read_uleb(const u8* base, usize size, usize& pos, usize& out) {
         out = 0;
-        u32 shift = 0;
-        while (pos < size) {
+        for (u32 shift = 0; shift < 42 && pos < size; shift += 7) {
             u8 b = base[pos++];
-            if (shift < 64) out |= u64(b & 0x7f) << shift;
+            out |= usize(b & 0x7f) << shift;
             if (!(b & 0x80)) return true;
-            shift += 7;
-            if (shift > 70) return false;
         }
         return false;
     }
 
-    void add_symbol(StringView raw, const String& install_name) {
-        if (raw.empty()) return;
-        if (raw.starts_with('_')) raw.remove_prefix(1);
-        if (raw.empty()) return;
-        sym_to_lib.try_emplace(String(raw), install_name);
+    // On-demand O(|raw_sym|) walk down the Mach-O export trie without indexing unused exports.
+    bool probe_trie(StringView rem) const {
+        const u8* base = reinterpret_cast<const u8*>(trie.data());
+        usize size = trie.size(), pos = 0;
+        for (int depth = 0; depth < 256; ++depth) {
+            usize term_size = 0;
+            if (!read_uleb(base, size, pos, term_size)) return false;
+            if (rem.empty()) return term_size != 0;
+            if (term_size > size - pos) return false;
+            pos += term_size;
+            if (pos >= size) return false;
+            u32 children = base[pos++];
+            bool matched = false;
+            for (u32 i = 0; i < children; ++i) {
+                usize start = pos;
+                while (pos < size && base[pos] != 0) ++pos;
+                if (pos >= size || pos == start) return false;
+                StringView edge(reinterpret_cast<const char*>(base + start), pos - start);
+                ++pos; // skip NUL
+                usize next = 0;
+                if (!read_uleb(base, size, pos, next)) return false;
+                if (rem.starts_with(edge)) {
+                    if (next >= size) return false;
+                    rem.remove_prefix(edge.size());
+                    pos = next;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return false;
     }
 
-    void walk_trie(const u8* trie, usize trie_size, usize off, String& prefix, const String& install_name, int depth) {
-        if (off >= trie_size || depth > 128) return;
-        usize pos = off;
-        u64 term_size = 0;
-        if (!read_uleb(trie, trie_size, pos, term_size)) return;
-        if (term_size > 0) add_symbol(prefix, install_name);
-        if (term_size > trie_size - pos) return;
-        pos += usize(term_size);
-        if (pos >= trie_size) return;
-        u8 n_children = trie[pos++];
-        usize saved_len = prefix.size();
-        for (u8 i = 0; i < n_children; ++i) {
-            while (pos < trie_size && trie[pos] != 0) prefix.push_back(char(trie[pos++]));
-            if (pos >= trie_size) {
-                prefix.resize(saved_len);
-                return;
+    void load_symtab(const StringSet& needed) {
+        symtab_loaded = true;
+        const u8* base = reinterpret_cast<const u8*>(slice.data());
+        usize slen = slice.size();
+        if (usize(symoff) + usize(nsyms) * 16 > slen || usize(stroff) + usize(strsize) > slen) return;
+        for (u32 i = 0; i < nsyms; ++i) {
+            const u8* ent = base + symoff + usize(i) * 16;
+            u32 strx = rd_le32(ent);
+            u8 type = ent[4];
+            if ((type & 0xe0u) == 0 && (type & 0x0eu) == 0x0eu && (type & 0x01u) != 0 && strx < strsize) {
+                const char* s = reinterpret_cast<const char*>(base + stroff + strx);
+                usize n = ::strnlen(s, strsize - strx);
+                StringView sv(s, n);
+                if (sv.starts_with('_') && needed.contains(String(sv.substr(1)))) symbols.insert(String(sv));
             }
-            ++pos; // skip NUL
-            u64 child_off = 0;
-            if (!read_uleb(trie, trie_size, pos, child_off)) {
-                prefix.resize(saved_len);
-                return;
-            }
-            walk_trie(trie, trie_size, usize(child_off), prefix, install_name, depth + 1);
-            prefix.resize(saved_len);
         }
     }
 
-    static String resolve_realpath(StringView path) {
-        String s(path);
+    static String resolve_realpath(StringView p) {
+        String s(p);
         if (char* r = ::realpath(s.c_str(), nullptr)) {
             String out(r);
             std::free(r);
@@ -94,67 +138,72 @@ struct DylibExports {
         return s;
     }
 
-    bool parse_macho(const String& data, StringView path, String& err) {
+    bool parse_macho(String& err) {
         const u8* buf = reinterpret_cast<const u8*>(data.data());
         usize len = data.size();
         if (len < 32) {
-            err = "'" + String(path) + "': truncated Mach-O";
+            err = "'" + path + "': truncated Mach-O";
             return false;
         }
         usize slice_off = 0, slice_size = len;
         u32 magic = rd_le32(buf);
         if (magic == 0xbebafecau || magic == 0xbfbafecau) {
-            // Fat / universal binary (big-endian header)
             bool fat64 = (magic == 0xbfbafecau);
             u32 nfat = rd_be32(buf + 4);
-            usize ent_size = fat64 ? 32 : 20;
-            bool found = false;
-            for (u32 i = 0; i < nfat; ++i) {
-                usize eoff = 8 + usize(i) * ent_size;
-                if (eoff + ent_size > len) break;
-                u32 cputype = rd_be32(buf + eoff);
-                if (cputype == 0x0100000cu) { // CPU_TYPE_ARM64
-                    slice_off = fat64 ? usize(rd_be64(buf + eoff + 8)) : usize(rd_be32(buf + eoff + 8));
-                    slice_size = fat64 ? usize(rd_be64(buf + eoff + 16)) : usize(rd_be32(buf + eoff + 12));
-                    found = true;
-                    break;
-                }
+            usize stride = fat64 ? 32 : 20, best = 0;
+            if (8 + stride * usize(nfat) > len) {
+                err = "'" + path + "': truncated universal header";
+                return false;
             }
-            if (!found || slice_off + 32 > len || slice_off + slice_size > len) {
-                err = "'" + String(path) + "': no arm64 slice in universal binary";
+            for (u32 i = 0; i < nfat; ++i) {
+                usize at = 8 + usize(i) * stride;
+                if (rd_be32(buf + at) != 0x0100000cu) continue;
+                best = at;
+                if ((rd_be32(buf + at + 4) & 0xffffffu) == 0) break; // prefer plain arm64 over arm64e
+            }
+            if (!best) {
+                err = "'" + path + "': no arm64 slice in universal binary";
+                return false;
+            }
+            slice_off = fat64 ? usize(rd_be64(buf + best + 8)) : usize(rd_be32(buf + best + 8));
+            slice_size = fat64 ? usize(rd_be64(buf + best + 16)) : usize(rd_be32(buf + best + 12));
+            if (slice_off > len || slice_size > len - slice_off || slice_size < 32) {
+                err = "'" + path + "': invalid arm64 slice bounds";
                 return false;
             }
         }
+        slice = StringView(data.data() + slice_off, slice_size);
         const u8* base = buf + slice_off;
         if (rd_le32(base) != 0xfeedfacfu) {
-            err = "'" + String(path) + "': not a 64-bit Mach-O dylib";
+            err = "'" + path + "': not a 64-bit Mach-O dylib";
             return false;
         }
-        u32 cputype = rd_le32(base + 4);
-        if (cputype != 0x0100000cu) {
-            err = "'" + String(path) + "': not an arm64 Mach-O dylib";
+        if (rd_le32(base + 4) != 0x0100000cu) {
+            err = "'" + path + "': not an arm64 Mach-O dylib";
             return false;
         }
-        u32 ncmds = rd_le32(base + 16);
-        u32 sizeofcmds = rd_le32(base + 20);
+        u32 ncmds = rd_le32(base + 16), sizeofcmds = rd_le32(base + 20);
         if (32 + usize(sizeofcmds) > slice_size) {
-            err = "'" + String(path) + "': invalid load commands size";
+            err = "'" + path + "': invalid load commands size";
             return false;
         }
-        String install_name;
         u32 export_off = 0, export_size = 0;
-        u32 symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
         usize pos = 32;
         for (u32 i = 0; i < ncmds && pos + 8 <= 32 + usize(sizeofcmds); ++i) {
-            u32 cmd = rd_le32(base + pos);
-            u32 cmdsize = rd_le32(base + pos + 4);
+            u32 cmd = rd_le32(base + pos), cmdsize = rd_le32(base + pos + 4);
             if (cmdsize < 8 || pos + cmdsize > 32 + usize(sizeofcmds)) break;
-            if (cmd == 0x0000000du && cmdsize >= 24) { // LC_ID_DYLIB
+            if ((cmd == 0x0du || cmd == 0x8000001fu) && cmdsize >= 24) { // LC_ID_DYLIB / LC_REEXPORT_DYLIB
                 u32 name_off = rd_le32(base + pos + 8);
                 if (name_off < cmdsize) {
                     const char* s = reinterpret_cast<const char*>(base + pos + name_off);
-                    usize max_n = cmdsize - name_off;
-                    install_name.assign(s, ::strnlen(s, max_n));
+                    String nm(s, ::strnlen(s, cmdsize - name_off));
+                    if (cmd == 0x0du) {
+                        id.name = std::move(nm);
+                        id.current_ver = rd_le32(base + pos + 16);
+                        id.compat_ver = rd_le32(base + pos + 20);
+                    } else if (!nm.empty()) {
+                        reexports.push_back(std::move(nm));
+                    }
                 }
             } else if (cmd == 0x80000033u && cmdsize >= 16) { // LC_DYLD_EXPORTS_TRIE
                 export_off = rd_le32(base + pos + 8);
@@ -172,152 +221,204 @@ struct DylibExports {
             }
             pos += cmdsize;
         }
-        if (install_name.empty() || install_name.starts_with('@')) install_name = resolve_realpath(path);
-        if (export_size > 0 && usize(export_off) + usize(export_size) <= slice_size) {
-            String prefix;
-            walk_trie(base + export_off, export_size, 0, prefix, install_name, 0);
-        } else if (nsyms > 0 && usize(symoff) + usize(nsyms) * 16 <= slice_size
-                   && usize(stroff) + usize(strsize) <= slice_size) {
-            for (u32 i = 0; i < nsyms; ++i) {
-                const u8* ent = base + symoff + usize(i) * 16;
-                u32 strx = rd_le32(ent);
-                u8 type = ent[4];
-                if ((type & 0xe0u) == 0 && (type & 0x0eu) == 0x0eu && (type & 0x01u) != 0 && strx < strsize) {
-                    const char* s = reinterpret_cast<const char*>(base + stroff + strx);
-                    usize max_n = strsize - strx;
-                    add_symbol(StringView(s, ::strnlen(s, max_n)), install_name);
-                }
-            }
-        }
+        if (id.name.empty() || id.name.starts_with('@')) id.name = resolve_realpath(path);
+        if (!id.current_ver) id.current_ver = 0x10000;
+        if (!id.compat_ver) id.compat_ver = 0x10000;
+        if (export_size > 0 && usize(export_off) + usize(export_size) <= slice_size)
+            trie = slice.substr(export_off, export_size);
         return true;
     }
 
-    static StringView trim(StringView s) {
-        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-            s.remove_prefix(1);
-        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-            s.remove_suffix(1);
+    static StringView strip_pad(StringView s) {
+        auto pad = [](char c) { return u8(c) <= ' ' || c == '\'' || c == '"'; };
+        while (!s.empty() && pad(s.front())) s.remove_prefix(1);
+        while (!s.empty() && pad(s.back())) s.remove_suffix(1);
         return s;
     }
-
-    static StringView unquote(StringView s) {
-        s = trim(s);
-        if (s.size() >= 2 && ((s.front() == '\'' && s.back() == '\'') || (s.front() == '"' && s.back() == '"'))) {
-            s.remove_prefix(1);
-            s.remove_suffix(1);
+    static StringView cut_char(StringView& s, char c) {
+        usize at = s.find(c);
+        StringView v = s.substr(0, at);
+        s.remove_prefix(at == StringView::npos ? s.size() : at + 1);
+        return v;
+    }
+    static u32 parse_packed_ver(StringView s) {
+        u32 v = 0;
+        for (int k = 0; k < 3; ++k) {
+            u32 n = 0;
+            StringView part = strip_pad(cut_char(s, '.'));
+            for (char c : part) {
+                if (c < '0' || c > '9') break;
+                n = n * 10 + u32(c - '0');
+            }
+            if (k == 0) v |= (std::min<u32>(n, 0xffffu)) << 16;
+            else if (k == 1) v |= (std::min<u32>(n, 0xffu)) << 8;
+            else v |= std::min<u32>(n, 0xffu);
         }
-        return s;
+        return v ? v : 0x10000;
     }
 
-    bool parse_tbd(const String& data, StringView path, String& err) {
-        String install_name;
-        // First pass: find top-level install-name
-        usize pos = 0;
-        while (pos < data.size()) {
-            usize nl = data.find('\n', pos);
-            if (nl == String::npos) nl = data.size();
-            StringView line(data.data() + pos, nl - pos);
-            StringView t = trim(line);
-            if (t.starts_with("install-name:")) {
-                install_name = String(unquote(t.substr(13)));
+    // Parses top-level install-name and versions immediately; defers symbol/reexport lists until needed.
+    bool parse_tbd_header(String& err) {
+        StringView text(data);
+        while (!text.empty()) {
+            StringView tail = text;
+            StringView line = cut_char(text, '\n');
+            StringView t = strip_pad(line);
+            if (t.empty() || t.starts_with('#') || t.starts_with("---")) continue;
+            if (t == "...") break;
+            StringView key = strip_pad(cut_char(line, ':'));
+            if (key.starts_with("- ")) key = strip_pad(key.substr(2));
+            StringView val = strip_pad(line);
+            if (key == "install-name" && id.name.empty()) id.name = String(val);
+            else if (key == "current-version") id.current_ver = parse_packed_ver(val);
+            else if (key == "compatibility-version") id.compat_ver = parse_packed_ver(val);
+            else if (val.empty() && (key == "exports" || key == "reexports" || key == "reexported-libraries")) {
+                pending_tbd = tail;
                 break;
             }
-            pos = nl + 1;
         }
-        if (install_name.empty()) {
-            err = "'" + String(path) + "': missing install-name in .tbd";
+        if (id.name.empty()) {
+            err = "'" + path + "': missing install-name in .tbd";
             return false;
         }
-        // Second pass: collect symbols from exports blocks targeting arm64 (or untargeted)
-        bool in_exports = false;
-        bool target_ok = true;
-        bool in_symbols = false;
-        bool in_targets = false;
-        String targets_buf;
-        pos = 0;
-        auto parse_sym_list = [&](StringView chunk) {
-            usize p = 0;
-            while (p < chunk.size()) {
-                usize c = chunk.find(',', p);
-                if (c == StringView::npos) c = chunk.size();
-                StringView tok = unquote(chunk.substr(p, c - p));
-                if (!tok.empty() && !tok.starts_with("$ld$")) add_symbol(tok, install_name);
-                p = c + 1;
-            }
-        };
-        auto finish_targets = [&]() {
-            target_ok = targets_buf.find("arm64") != String::npos;
-            targets_buf.clear();
-            in_targets = false;
-        };
-        while (pos < data.size()) {
-            usize nl = data.find('\n', pos);
-            if (nl == String::npos) nl = data.size();
-            StringView line(data.data() + pos, nl - pos);
-            pos = nl + 1;
-            StringView t = trim(line);
-            if (t.empty() || t.starts_with('#')) continue;
-            if (t == "---" || t == "...") {
-                in_exports = false;
-                in_symbols = false;
-                in_targets = false;
-                continue;
-            }
-            if (in_symbols) {
-                usize rb = t.find(']');
-                if (rb != StringView::npos) {
-                    if (target_ok) parse_sym_list(t.substr(0, rb));
-                    in_symbols = false;
-                } else if (target_ok) {
-                    parse_sym_list(t);
-                }
-                continue;
-            }
-            if (in_targets) {
-                usize rb = t.find(']');
-                if (rb != StringView::npos) {
-                    targets_buf += t.substr(0, rb);
-                    finish_targets();
-                } else {
-                    targets_buf += t;
-                }
-                continue;
-            }
-            if (!line.empty() && line[0] != ' ' && line[0] != '\t' && line[0] != '-') {
-                in_exports = t.starts_with("exports:");
+        return true;
+    }
+
+    void parse_tbd_exports(StringView text, const StringSet& needed) {
+        bool top = true, doc_active = true, target_ok = true, exporting = false;
+        while (!text.empty()) {
+            StringView tail = text;
+            StringView line = cut_char(text, '\n');
+            StringView t = strip_pad(line);
+            if (t.empty() || t.starts_with('#') || t == "...") continue;
+            if (t.starts_with("---")) {
+                top = false;
+                doc_active = false;
                 target_ok = true;
+                exporting = false;
                 continue;
             }
-            if (!in_exports) continue;
-            if (t.starts_with("- ")) t = trim(t.substr(2));
-            if (t.starts_with("targets:") || t.starts_with("archs:")) {
-                usize lb = t.find('[');
-                if (lb != StringView::npos) {
-                    StringView rest = t.substr(lb + 1);
-                    usize rb = rest.find(']');
-                    if (rb != StringView::npos) {
-                        targets_buf = String(rest.substr(0, rb));
-                        finish_targets();
-                    } else {
-                        targets_buf = String(rest);
-                        in_targets = true;
+            StringView key = strip_pad(cut_char(line, ':'));
+            if (key.starts_with("- ")) key = strip_pad(key.substr(2));
+            StringView val = strip_pad(line);
+            if (key == "install-name" && !top) {
+                auto it = std::ranges::find(reexports, val);
+                doc_active = (it != reexports.end());
+                if (doc_active) reexports.erase(it);
+                continue;
+            }
+            if (val.empty() && !key.empty()) {
+                if (key == "exports" || key == "reexports" || key == "reexported-libraries")
+                    exporting = true, target_ok = true;
+                continue;
+            }
+            if (val.starts_with('[')) {
+                usize lb = tail.find('[');
+                if (lb == StringView::npos) break;
+                text = tail.substr(lb + 1);
+                usize rb = text.find(']');
+                if (rb == StringView::npos) break;
+                StringView list = text.substr(0, rb);
+                text.remove_prefix(rb + 1);
+                bool is_targets = (key == "targets" || key == "archs");
+                bool is_syms = exporting && (key == "symbols" || key == "weak-symbols" || key == "weak-def-symbols");
+                bool is_libs = exporting && (key == "libraries" || key == "re-exports");
+                if (is_targets) {
+                    target_ok = false;
+                    while (!list.empty()) {
+                        StringView tok = strip_pad(cut_char(list, ','));
+                        if (tok.find("arm64") != StringView::npos) target_ok = true;
                     }
+                    continue;
                 }
-            } else if (t.starts_with("symbols:")) {
-                usize lb = t.find('[');
-                if (lb != StringView::npos) {
-                    StringView rest = t.substr(lb + 1);
-                    usize rb = rest.find(']');
-                    if (rb != StringView::npos) {
-                        if (target_ok) parse_sym_list(rest.substr(0, rb));
-                    } else {
-                        if (target_ok) parse_sym_list(rest);
-                        in_symbols = true;
+                if (!doc_active || !target_ok || (!is_syms && !is_libs)) continue;
+                while (!list.empty()) {
+                    StringView tok = strip_pad(cut_char(list, ','));
+                    if (tok.empty() || tok.starts_with("$ld$")) continue;
+                    if (is_libs) {
+                        if (!contains(reexports, String(tok))) reexports.push_back(String(tok));
+                    } else if (tok.starts_with('_') && needed.contains(String(tok.substr(1)))) {
+                        symbols.insert(String(tok));
                     }
                 }
             }
         }
+    }
+};
+
+struct DylibSet {
+    Vec<Unique<DylibFile>> files;
+    Vec<DylibId> ids;
+    usize expanded = 0;
+    String sdk_root;
+
+    bool add(StringView path, String& err) {
+        auto f = std::make_unique<DylibFile>();
+        if (!f->load(path, ids.size(), err)) return false;
+        for (const DylibId& existing : ids)
+            if (existing.name == f->id.name) return true;
+        ids.push_back(f->id);
+        files.push_back(std::move(f));
         return true;
+    }
+
+    // Looks up un-underscored C symbol name; lazily expands LC_REEXPORT_DYLIB / .tbd re-exports on miss.
+    const DylibId* lookup(StringView c_name, const StringSet& needed) {
+        if (files.empty() || c_name.empty()) return nullptr;
+        String raw = "_" + String(c_name);
+        usize k = 0;
+        for (;;) {
+            while (k < files.size()) {
+                DylibFile& f = *files[k++];
+                if (f.has(raw, needed)) return &ids[f.provider];
+            }
+            if (expanded >= files.size()) return nullptr;
+            usize p_idx = expanded++;
+            usize prov = files[p_idx]->provider;
+            String parent_path = files[p_idx]->path;
+            Vec<String> kids = files[p_idx]->reexports;
+            for (const String& child : kids) {
+                bool dup = false;
+                for (const auto& ef : files)
+                    if (ef->id.name == child) {
+                        dup = true;
+                        break;
+                    }
+                if (dup) continue;
+                String resolved = resolve_reexport(parent_path, child);
+                if (resolved.empty()) continue;
+                auto cf = std::make_unique<DylibFile>();
+                String err;
+                if (cf->load(resolved, prov, err)) files.push_back(std::move(cf));
+            }
+        }
+    }
+
+   private:
+    String resolve_reexport(StringView parent_path, StringView child) const {
+        if (child.starts_with("@loader_path/") || child.starts_with("@rpath/")) {
+            usize slash = parent_path.rfind('/');
+            String dir = slash == StringView::npos ? "" : String(parent_path.substr(0, slash + 1));
+            String cand = dir + String(child.substr(child.find('/') + 1));
+            if (::access(cand.c_str(), R_OK) == 0) return cand;
+        }
+        if (child.starts_with('/')) {
+            // Try matching SDK .tbd stub first when parent came from an SDK or sdk_root is set.
+            String no_ext(child);
+            if (no_ext.ends_with(".dylib")) no_ext.resize(no_ext.size() - 6);
+            usize sys_pos = std::min(parent_path.find("/System/Library/"), parent_path.find("/usr/lib/"));
+            if (sys_pos != StringView::npos) {
+                String tbd = String(parent_path.substr(0, sys_pos)) + no_ext + ".tbd";
+                if (::access(tbd.c_str(), R_OK) == 0) return tbd;
+            }
+            if (!sdk_root.empty()) {
+                String tbd = sdk_root + no_ext + ".tbd";
+                if (::access(tbd.c_str(), R_OK) == 0) return tbd;
+            }
+            String direct(child);
+            if (::access(direct.c_str(), R_OK) == 0) return direct;
+        }
+        return {};
     }
 };
 

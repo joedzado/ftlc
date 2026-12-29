@@ -51,6 +51,21 @@ void Parser::finish_gates() {
             } else ++i;
         auto it = runtime_.find("__ftl_thread_create");
         bool threads = it != runtime_.end() && it->second->body;
+        if constexpr (target_os_macos) {
+            if (!func_by_id_.empty() || !prog_.host_names.empty()) {
+                for (const char* rn : {"__ftl_host_attach_if_needed", "__ftl_foreign_detach"})
+                    if (Func* af = runtime_func(rn)) {
+                        if (!af->body && !af->queued) {
+                            lazy_queue_.push_back(af);
+                            af->queued = true;
+                            af->gated = false;
+                            more = true;
+                        }
+                        if (af->body && !contains(prog_.roots, af)) prog_.roots.push_back(af);
+                        threads |= af->body != nullptr;
+                    }
+            }
+        }
         if (threads && !thr_gated_.empty()) {
             for (Func* f : thr_gated_) lazy_queue_.push_back(f), f->gated = false;
             thr_gated_.clear();

@@ -22,16 +22,19 @@ struct LowerOptions {
     bool call_scan = false;
     bool nonnull = false;
     bool link = false;
+    bool has_dylibs = false;
     const Vec<String>* units = nullptr;
     UnorderedSet<const Func*>* reached = nullptr;
     Vec<UndefinedUse>* undefined = nullptr;
+    Vec<Pair<const Var*, Func*>>* undefined_vars = nullptr;
 };
 
 [[noreturn]] void report_undefined(Program& prog, const Vec<UndefinedUse>& undefined, const Vec<String>* units);
+[[noreturn]] void report_undefined_vars_list(const Vec<Pair<const Var*, Func*>>& uses);
 
 [[nodiscard]] int sysv_words(Type* t, char* w);
 
 [[nodiscard]] Module lower(Program& prog, const LowerOptions& opts);
-Function* host_wrapper(Function* f);
+Function* host_wrapper(Function* f, Function* attach = nullptr);
 
 }
