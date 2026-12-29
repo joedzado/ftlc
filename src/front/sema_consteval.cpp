@@ -3,6 +3,10 @@
 
 #include <cmath>
 #include <cstdarg>
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <dlfcn.h>
+#include <sys/mman.h>
+#endif
 
 #include "front/parser_impl.h"
 
@@ -140,12 +144,126 @@ struct ConstEval {
     static constexpr u32 reg = ~0u;
     Vec<Slot> env{};
     Vec<i64> argstack{};
+    struct Leaf {
+        enum Kind : u8 { None = 0, Const, ThisOff, ArrayIdx, FieldLoad, FieldPtrIdx };
+        Func* f = nullptr;
+        Kind kind = None;
+        u32 off = 0;
+        i64 stride = 0; // or const value for Const
+        Type* ty = nullptr;
+    };
+    static constexpr usize leaf_slots = 1024;
+    struct BcInst {
+        enum Op : u8 {
+            CONST, MOV, WRAP,
+            DECL_BLK, MARK_WRITTEN, GLOBAL_ADDR, STR_ADDR,
+            ADD_IMM, PTR_ADD_IMM, PTR_ADD, PTR_SUB, PTR_DIFF, LEA_IDX,
+            LOAD, STORE, MEMCOPY, MEMZERO,
+            ADD_U64, SUB_U64, MUL_U64,
+            ADD_U32, SUB_U32, MUL_U32,
+            ADD_I64, SUB_I64, MUL_I64,
+            ADD_I32, SUB_I32, MUL_I32,
+            DIV_U64, REM_U64, DIV_I64, REM_I64,
+            DIV_U32, REM_U32, DIV_I32, REM_I32,
+            BIT_AND, BIT_OR, BIT_XOR, BIT_NOT,
+            AND_IMM, OR_IMM, XOR_IMM,
+            SHL_U64, SHL_U32, SHR_U64, SHR_U32, SHR_I64, SHR_I32,
+            SHL_U64_IMM, SHL_U32_IMM, SHR_U64_IMM, SHR_U32_IMM, SHR_I64_IMM, SHR_I32_IMM,
+            ADD_U64_IMM, ADD_U32_IMM, ADD_I64_IMM, ADD_I32_IMM,
+            NEG_U64, NEG_U32, NEG_I64, NEG_I32,
+            LOG_NOT, CTZ_U64,
+            EQ, NE, LT_S, LE_S, GT_S, GE_S, LT_U, LE_U, GT_U, GE_U,
+            JMP, JZ, JNZ, SWITCH,
+            PUSH_ARG, CALL,
+            RET, RET_VOID, TRAP, END,
+        };
+        Op op;
+        u8 sub;
+        u16 dst;
+        u16 a;
+        u16 b;
+        i64 imm;
+    };
+    struct BcSwitch {
+        i64 low = 0;
+        u32 dflt_pc = ~0u;
+        u32 exit_pc = 0;
+        bool is_64 = false;
+        Vec<u32> dense{};
+        Vec<Pair<i64, u32>> sparse{};
+    };
+    struct BcProg {
+        bool failed = false;
+        bool has_blks = false;
+        u8 ret_wrap = 7; // 0..6 wrap_fast, 7 = no wrap, 8 = void, 9 = aggregate
+        u16 num_regs = 0;
+        u16 num_blks = 0;
+        u32 calls = 0;
+        void* jit_fn = nullptr;
+        bool jit_tried = false;
+        Vec<u16> param_regs{};
+        Vec<u8> param_is_blk{};
+        Vec<u32> param_blk_size{};
+        Vec<u8> param_wrap{};
+        Vec<Pair<u16, u32>> entry_blks{};
+        Vec<BcSwitch> switches{};
+        Vec<BcInst> code{};
+    };
+    struct BcFast {
+        Func* f = nullptr;
+        BcProg* bc = nullptr;
+    };
+    struct BcVarLoc { u16 reg; u16 blk; bool is_blk; };
+#if defined(__aarch64__) && defined(__APPLE__)
+    struct JitSlab {
+        u8* base = nullptr;
+        usize used = 0;
+        usize cap = 0;
+        void (*icache)(void*, usize) = nullptr;
+        void* emit(const Vec<u32>& insns) {
+            usize bytes = insns.size() * 4;
+            if (!bytes) return nullptr;
+            if (!icache) {
+                void* h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+                if (h) icache = reinterpret_cast<void (*)(void*, usize)>(dlsym(h, "sys_icache_invalidate"));
+                if (!icache) return nullptr;
+            }
+            if (!base) {
+                cap = usize{2} << 20; // 2 MiB
+                void* p = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) return nullptr;
+                base = static_cast<u8*>(p);
+                used = 0;
+            }
+            if (used + bytes > cap) return nullptr;
+            if (mprotect(base, cap, PROT_READ | PROT_WRITE) != 0) return nullptr;
+            u8* dst = base + used;
+            std::memcpy(dst, insns.data(), bytes);
+            used += (bytes + 15) & ~usize{15};
+            if (mprotect(base, cap, PROT_READ | PROT_EXEC) != 0) return nullptr;
+            icache(dst, bytes);
+            return dst;
+        }
+        ~JitSlab() {
+            if (base) munmap(base, cap);
+        }
+    };
+#endif
     struct Spare {
         Vec<Blk> mem;
         Vec<Slot> env;
         Vec<i64> argstack;
         EvalArena stack, kept;
         UnorderedMap<i64, u64> long_hash;
+        Leaf leaves[leaf_slots]{};
+        UnorderedMap<Func*, std::unique_ptr<BcProg>> bc_cache;
+        BcFast bc_fast[leaf_slots]{};
+        UnorderedMap<Var*, u8> bc_var_flags;
+        UnorderedMap<Var*, BcVarLoc> bc_vmap;
+        Vec<Var*> bc_seen_vars;
+#if defined(__aarch64__) && defined(__APPLE__)
+        JitSlab jit_slab;
+#endif
     };
     static constexpr usize spare_blocks = usize{1} << 16;
     Spare* spare = nullptr;
@@ -2399,6 +2517,199 @@ struct ConstEval {
         return f->constexpr_kind == 1 && !f->cls && f->runtime == false
             && (interner().name(f->name) == "operator new" || interner().name(f->name) == "operator delete");
     }
+    [[gnu::noinline]] Leaf classify_leaf(Func* f) {
+        Leaf res{};
+        res.f = f;
+        if (!f->body || f->body_errors || f->dispatcher || f->va || f->ty->variadic || f->constexpr_kind == 1
+            || f->is_virtual || f->is_pure || f->params.size() > 2)
+            return res;
+        Type* rt = f->ty->base;
+        if (!rt || rt->is_aggregate() || rt->is_float() || rt->kind == TypeKind::Void) return res;
+        for (Var* pv : f->params)
+            if (!reg_type(pv->ty) && pv->ty->kind != TypeKind::Ref) return res;
+        Stmt* st = f->body;
+        while (st->kind == StmtKind::Block && st->clist().size() == 1) st = st->clist()[0];
+        if (st->kind != StmtKind::Return || !st->expr) return res;
+        Expr* rx = st->expr;
+        auto strip_cast = [](Expr* x) -> Expr* {
+            while (x && x->kind == ExprKind::Cast && (x->ty->is_ptr() || x->ty->kind == TypeKind::Ref || x->ty->is_integer())
+                   && x->a && (x->a->ty->is_ptr() || x->a->ty->kind == TypeKind::Ref || x->a->ty->is_integer()))
+                x = x->a;
+            return x;
+        };
+        // 1. return <int constant>
+        if (rx->kind == ExprKind::Int && !rx->ty->is_float()) {
+            res.kind = Leaf::Const;
+            res.stride = wrap(rx->ival, rt);
+            return res;
+        }
+        if (f->params.empty()) return res;
+        Var* p0 = f->params[0];
+        // Match an address expression of the form: p0 + const_off (with optional Deref/Member/AddrOf)
+        auto match_this_off = [&](Expr* x, i64& off_out) -> bool {
+            i64 off = 0;
+            while (x) {
+                if (x->kind == ExprKind::Cast && (x->ty->is_ptr() || x->ty->kind == TypeKind::Ref)
+                    && x->a->ty->is_ptr()) {
+                    x = x->a;
+                } else if (x->kind == ExprKind::AddrOf && x->a->kind == ExprKind::Deref) {
+                    x = x->a->a;
+                } else if (x->kind == ExprKind::AddrOf && x->a->kind == ExprKind::Member && !x->a->bit_width) {
+                    off += x->a->ival;
+                    x = x->a->a;
+                    if (x->kind == ExprKind::Deref) x = x->a;
+                } else if (x->kind == ExprKind::Add && x->b->kind == ExprKind::Int && !x->b->ty->is_float()) {
+                    off += x->b->ival;
+                    x = x->a;
+                } else if (x->kind == ExprKind::Var && x->var == p0 && (p0->ty->is_ptr() || p0->ty->kind == TypeKind::Ref)) {
+                    off_out = off;
+                    return true;
+                } else {
+                    return false;
+                }
+            }
+            return false;
+        };
+        // Match a scaled index expression: p1 * stride (or p1 with stride 1)
+        auto match_idx = [&](Expr* x, Var* p1, i64& stride_out) -> bool {
+            i64 stride = 1;
+            x = strip_cast(x);
+            if (x->kind == ExprKind::Mul) {
+                Expr *a = strip_cast(x->a), *b = strip_cast(x->b);
+                if (b->kind == ExprKind::Int && !b->ty->is_float() && a->kind == ExprKind::Var && a->var == p1) {
+                    stride = b->ival;
+                    stride_out = stride;
+                    return true;
+                }
+                if (a->kind == ExprKind::Int && !a->ty->is_float() && b->kind == ExprKind::Var && b->var == p1) {
+                    stride = a->ival;
+                    stride_out = stride;
+                    return true;
+                }
+                return false;
+            }
+            if (x->kind == ExprKind::Var && x->var == p1) {
+                stride_out = 1;
+                return true;
+            }
+            return false;
+        };
+        // 2. return this + off (e.g. data(), begin(), end())
+        if (f->params.size() == 1 && (rt->is_ptr() || rt->kind == TypeKind::Ref)) {
+            i64 off = 0;
+            if (match_this_off(rx, off) && off >= 0 && off <= 0x7FFFFFFF) {
+                res.kind = Leaf::ThisOff;
+                res.off = u32(off);
+                return res;
+            }
+        }
+        // 3. return this->field (scalar load)
+        if (f->params.size() == 1 && rx->kind == ExprKind::Member && !rx->bit_width && scalar_width(width(rt))
+            && rx->ty == rt) {
+            i64 off = rx->ival;
+            Expr* base = rx->a;
+            if (base->kind == ExprKind::Deref) {
+                i64 base_off = 0;
+                if (match_this_off(base->a, base_off) && base_off + off >= 0 && base_off + off <= 0x7FFFFFFF) {
+                    res.kind = Leaf::FieldLoad;
+                    res.off = u32(base_off + off);
+                    res.ty = rt;
+                    return res;
+                }
+            }
+        }
+        // 4. return &this->arr[i] or &this->ptr[i]
+        if (f->params.size() == 2 && (rt->is_ptr() || rt->kind == TypeKind::Ref)) {
+            Var* p1 = f->params[1];
+            if (!p1->ty->is_integer()) return res;
+            Expr* inner = rx;
+            if (inner->kind == ExprKind::Cast && (inner->ty->is_ptr() || inner->ty->kind == TypeKind::Ref))
+                inner = inner->a;
+            if (inner->kind == ExprKind::AddrOf && inner->a->kind == ExprKind::Deref) inner = inner->a->a;
+            if (inner->kind == ExprKind::Add) {
+                i64 off = 0, stride = 0;
+                if (match_this_off(inner->a, off) && match_idx(inner->b, p1, stride) && off >= 0 && off <= 0x7FFFFFFF) {
+                    res.kind = Leaf::ArrayIdx;
+                    res.off = u32(off);
+                    res.stride = stride;
+                    return res;
+                }
+                // Check ptr field load: (this->ptr) + i * stride
+                Expr* lhs = inner->a;
+                if (lhs->kind == ExprKind::Member && !lhs->bit_width && lhs->ty->is_ptr()
+                    && lhs->a->kind == ExprKind::Deref && match_this_off(lhs->a->a, off)
+                    && match_idx(inner->b, p1, stride) && off + lhs->ival >= 0 && off + lhs->ival <= 0x7FFFFFFF) {
+                    res.kind = Leaf::FieldPtrIdx;
+                    res.off = u32(off + lhs->ival);
+                    res.stride = stride;
+                    res.ty = lhs->ty;
+                    return res;
+                }
+            }
+        }
+        return res;
+    }
+    bool try_leaf_call(Expr* e, Func* f, i64* out) {
+        if (!f->body) {
+            if (f->dispatch_of() || native_id(f) != NatPlain || (f->constexpr_kind == 1 && !p->defining_.empty())) return false;
+            parse_body(f);
+            if (!f->body) return false;
+        }
+        if (!adopted) adopt();
+        if (!spare) spare = new Spare;
+        Leaf& slot = spare->leaves[(reinterpret_cast<uptr>(f) >> 4) & (leaf_slots - 1)];
+        if (slot.f != f) slot = classify_leaf(f);
+        if (slot.kind == Leaf::None) return false;
+        const Vec<Expr*>& args = e->cargs();
+        if (args.size() != f->params.size()) return false;
+        if (++steps > max_steps) return step_limit(), *out = 0, true;
+        switch (slot.kind) {
+            case Leaf::Const:
+                for (Expr* a : args) eval(a);
+                *out = ok ? slot.stride : 0;
+                return true;
+            case Leaf::ThisOff: {
+                i64 a0 = eval(args[0]);
+                if (!ok) return *out = 0, true;
+                *out = slot.off ? in_object(e, a0, i64(u64(a0) + slot.off)) : a0;
+                return true;
+            }
+            case Leaf::FieldLoad: {
+                if (no_reads) return false;
+                i64 a0 = eval(args[0]);
+                if (!ok) return *out = 0, true;
+                *out = load(i64(u64(a0) + slot.off), slot.ty);
+                return true;
+            }
+            case Leaf::ArrayIdx: {
+                i64 a0 = eval(args[0]);
+                i64 a1 = eval(args[1]);
+                if (!ok) return *out = 0, true;
+                i64 idx = wrap(a1, f->params[1]->ty);
+                i64 delta = 0;
+                if (slot.stride == 1) delta = idx;
+                else if (__builtin_mul_overflow(idx, slot.stride, &delta)) return fail(), *out = 0, true;
+                i64 base = i64(u64(a0) + slot.off);
+                *out = in_object(e, base, i64(u64(base) + u64(delta)));
+                return true;
+            }
+            case Leaf::FieldPtrIdx: {
+                if (no_reads) return false;
+                i64 a0 = eval(args[0]);
+                i64 a1 = eval(args[1]);
+                if (!ok) return *out = 0, true;
+                i64 ptr = load(i64(u64(a0) + slot.off), slot.ty);
+                if (!ok) return *out = 0, true;
+                i64 idx = wrap(a1, f->params[1]->ty);
+                i64 delta = 0;
+                if (slot.stride == 1) delta = idx;
+                else if (__builtin_mul_overflow(idx, slot.stride, &delta)) return fail(), *out = 0, true;
+                *out = in_object(e, ptr, i64(u64(ptr) + u64(delta)));
+                return true;
+            }
+            default: return false;
+        }
+    }
     i64 call(Expr* e) {
         Func* f = e->fn;
         if (!f || !cxx) return fail(), 0;
@@ -2406,6 +2717,10 @@ struct ConstEval {
             return limit("calls nested 512 deep (the limit is fixed: -fconstexpr-depth= has no effect)"), 0;
         if (stack_low()) return limit("the compiler's stack"), 0;
         deepest = std::max(deepest, depth + 1);
+        if (!trace && !e->ival && !e->lv_comma && f->constexpr_kind != 1 && !f->dispatcher && !f->va && !f->ty->variadic) {
+            i64 leaf_r = 0;
+            if (try_leaf_call(e, f, &leaf_r)) return leaf_r;
+        }
         bool replaced = replaced_alloc(f);
         if (f->constexpr_kind == 1 && !replaced && (!f->is_ctor || p->ce_strict_)) {
             if (trace) stop(callee_loc(e, f), "call to non-constexpr function '" + Types::signature(f) + "'");
@@ -2492,6 +2807,2527 @@ struct ConstEval {
         argstack.erase(argstack.begin() + at);
         return t;
     }
+    static u8 wrap_code(const Type* t) {
+        if (!t || t->size >= 8 || !t->is_integer()) return 7;
+        if (t->kind == TypeKind::Bool) return 0;
+        if (t->size == 1) return uns(t) ? 2 : 1;
+        if (t->size == 2) return uns(t) ? 4 : 3;
+        return uns(t) ? 6 : 5;
+    }
+    [[gnu::always_inline]] static i64 wrap_fast(i64 v, u8 wc) {
+        switch (wc) {
+            case 0: return v != 0;
+            case 1: return i8(v);
+            case 2: return u8(v);
+            case 3: return i16(v);
+            case 4: return u16(v);
+            case 5: return i64(i32(v));
+            case 6: return i64(u32(v));
+            default: return v;
+        }
+    }
+    static u8 load_code(const Type* t) {
+        if (t->kind == TypeKind::Ref || t->is_ptr()) return 7;
+        if (t->kind == TypeKind::Bool) return 0;
+        if (t->size == 1) return uns(t) ? 2 : 1;
+        if (t->size == 2) return uns(t) ? 4 : 3;
+        if (t->size == 4) return uns(t) ? 6 : 5;
+        return 7;
+    }
+    static usize load_width(u8 lc) {
+        static constexpr u8 w[8] = {1, 1, 1, 2, 2, 4, 4, 8};
+        return w[lc & 7];
+    }
+    static bool stmt_has_loop(const Stmt* s) {
+        if (!s) return false;
+        switch (s->kind) {
+            case StmtKind::For: case StmtKind::While: case StmtKind::DoWhile: return true;
+            case StmtKind::Block: case StmtKind::Decl:
+                for (const Stmt* c : s->clist()) if (stmt_has_loop(c)) return true;
+                return false;
+            case StmtKind::If: return stmt_has_loop(s->body) || stmt_has_loop(s->els);
+            case StmtKind::Switch: return stmt_has_loop(s->body);
+            default: return false;
+        }
+    }
+    bool is_throw_expr(const Expr* e) const {
+        if (!e || !p->exc_obj_) return false;
+        if (e->kind == ExprKind::Comma) return is_throw_expr(e->a) || is_throw_expr(e->b);
+        if (e->kind == ExprKind::Assign && e->a && e->a->kind == ExprKind::Var
+            && (e->a->var == p->exc_obj_ || e->a->var == p->exc_type_))
+            return true;
+        if (e->kind == ExprKind::StmtExpr && e->stmt && e->stmt->kind == StmtKind::Block) {
+            for (const Stmt* c : e->stmt->clist())
+                if (c->kind == StmtKind::Expr && is_throw_expr(c->expr)) return true;
+        }
+        return false;
+    }
+    [[gnu::noinline]] BcProg compile_bc(Func* f, int inline_depth = 0) {
+        BcProg bc{};
+        if constexpr (target_ptr_size != 8) return bc.failed = true, bc;
+        if (!f->body || f->body_errors || f->dispatcher || f->va || f->ty->variadic || f->constexpr_kind == 1)
+            return bc.failed = true, bc;
+        Type* rt = f->ty->base;
+        if (!rt || rt->is_float() || long_double_width(rt)) return bc.failed = true, bc;
+
+        // Pre-scan: find all local Vars whose address is taken (or are non-reg types / uninit)
+        UnorderedMap<Var*, u8> local_var_flags;
+        Vec<Var*> local_seen_vars;
+        auto& var_flags = inline_depth == 0 ? spare->bc_var_flags : local_var_flags;
+        auto& seen_vars = inline_depth == 0 ? spare->bc_seen_vars : local_seen_vars;
+        var_flags.clear();
+        seen_vars.clear();
+        auto note_var = [&](Var* v) {
+            if (v && !v->global) seen_vars.push_back(v);
+        };
+        bool scan_ok = true;
+        auto scan_expr = [&](auto&& self, Expr* e, bool need_addr) -> void {
+            if (!e || !scan_ok) return;
+            if (is_throw_expr(e)) return;
+            if (e->ty && (e->ty->is_float() || e->ty->bitw)) { scan_ok = false; return; }
+            switch (e->kind) {
+                case ExprKind::Var:
+                    if (!e->var->global) {
+                        Var* v = e->var;
+                        if (Var* al = elided(v)) {
+                            if (al == v) {
+                                if (f->params.empty() || !f->params[0]->ty->is_ptr()) { scan_ok = false; return; }
+                                return;
+                            }
+                            v = al;
+                        }
+                        note_var(v);
+                        if (v->ty->kind == TypeKind::Ref) return;
+                        if (need_addr || e->ty->is_aggregate() || !reg_type(v->ty) || v->at_ptr
+                            || e->ty->kind != v->ty->kind)
+                            var_flags[v] |= 1;
+                    }
+                    return;
+                case ExprKind::AddrOf:
+                    self(self, e->a, true);
+                    return;
+                case ExprKind::Member:
+                    if (e->bit_width) { scan_ok = false; return; }
+                    self(self, e->a, true);
+                    return;
+                case ExprKind::Deref:
+                    if (e->in_union) { scan_ok = false; return; }
+                    self(self, e->a, false);
+                    return;
+                case ExprKind::Assign:
+                    if (e->a->kind == ExprKind::Var && !e->a->var->global && !e->ty->is_aggregate()
+                        && e->b->kind != ExprKind::InitList) {
+                        self(self, e->a, false);
+                        self(self, e->b, false);
+                    } else {
+                        self(self, e->a, true);
+                        self(self, e->b, false);
+                    }
+                    return;
+                case ExprKind::PreInc:
+                case ExprKind::PostInc:
+                    if (e->a->kind == ExprKind::Var && !e->a->var->global && e->ty == e->a->ty)
+                        self(self, e->a, false);
+                    else
+                        self(self, e->a, true);
+                    return;
+                case ExprKind::Call:
+                    if (!e->fn || e->ival || e->lv_comma) { scan_ok = false; return; }
+                    for (Expr* a : e->cargs()) self(self, a, false);
+                    return;
+                case ExprKind::InitList:
+                    for (Expr* a : e->cargs()) self(self, a, false);
+                    return;
+                case ExprKind::Cond:
+                    self(self, e->a, false);
+                    self(self, e->b, need_addr);
+                    self(self, e->c, need_addr);
+                    return;
+                case ExprKind::Comma:
+                    self(self, e->a, false);
+                    self(self, e->b, need_addr);
+                    return;
+                case ExprKind::Cast:
+                    if (e->bit_offset == Expr::reinterpreting || (e->a && e->a->ty && (e->a->ty->is_float() || e->a->ty->bitw)))
+                        { scan_ok = false; return; }
+                    self(self, e->a, false);
+                    return;
+                case ExprKind::Int:
+                case ExprKind::Str:
+                    return;
+                case ExprKind::Neg:
+                case ExprKind::BitNot:
+                case ExprKind::LogNot:
+                    self(self, e->a, false);
+                    return;
+                case ExprKind::Add: case ExprKind::Sub: case ExprKind::Mul: case ExprKind::Div: case ExprKind::Rem:
+                case ExprKind::Shl: case ExprKind::Shr: case ExprKind::BitAnd: case ExprKind::BitOr: case ExprKind::BitXor:
+                case ExprKind::Eq: case ExprKind::Ne: case ExprKind::Lt: case ExprKind::Le: case ExprKind::Gt: case ExprKind::Ge:
+                case ExprKind::LogAnd: case ExprKind::LogOr:
+                    self(self, e->a, false);
+                    self(self, e->b, false);
+                    return;
+                default:
+                    scan_ok = false;
+                    return;
+            }
+        };
+        auto scan_stmt = [&](auto&& self, Stmt* s) -> void {
+            if (!s || !scan_ok) return;
+            switch (s->kind) {
+                case StmtKind::Empty: case StmtKind::Break: case StmtKind::Continue: return;
+                case StmtKind::Block:
+                    for (Stmt* c : s->clist()) self(self, c);
+                    return;
+                case StmtKind::Expr:
+                    scan_expr(scan_expr, s->expr, false);
+                    return;
+                case StmtKind::Decl:
+                    if (s->var) {
+                        if (s->var->global || s->var->at_ptr) { scan_ok = false; return; }
+                        if (Var* al = elided(s->var)) {
+                            if (al != s->var || f->params.empty() || !f->params[0]->ty->is_ptr()) { scan_ok = false; return; }
+                            if (s->expr && (s->expr->kind == ExprKind::InitList || s->expr->kind == ExprKind::Str)) { scan_ok = false; return; }
+                        } else {
+                            note_var(s->var);
+                            if (s->var->ty->kind == TypeKind::Ref) {
+                                // Local reference initialized by Assign(Var(ref), ptr_expr)
+                                if (!s->expr || s->expr->kind != ExprKind::Assign || s->expr->a->kind != ExprKind::Var
+                                    || s->expr->a->var != s->var) { scan_ok = false; return; }
+                            } else if (!s->expr || !reg_type(s->var->ty) || s->var->ty->is_aggregate()
+                                || (s->var->cv & Var::obj_const && s->var->ty->is_scalar() && !s->var->is_temp))
+                                var_flags[s->var] |= 1;
+                        }
+                    }
+                    scan_expr(scan_expr, s->expr, false);
+                    for (Stmt* c : s->clist()) self(self, c);
+                    return;
+                case StmtKind::Return:
+                    scan_expr(scan_expr, s->expr, false);
+                    return;
+                case StmtKind::If:
+                    scan_expr(scan_expr, s->expr, false);
+                    self(self, s->body);
+                    self(self, s->els);
+                    return;
+                case StmtKind::For:
+                    self(self, s->init);
+                    scan_expr(scan_expr, s->expr, false);
+                    self(self, s->body);
+                    scan_expr(scan_expr, s->step, false);
+                    return;
+                case StmtKind::While:
+                case StmtKind::DoWhile:
+                    scan_expr(scan_expr, s->expr, false);
+                    self(self, s->body);
+                    return;
+                case StmtKind::Switch:
+                    for (Stmt* c : s->clist())
+                        if (c->expr) { scan_ok = false; return; }
+                    scan_expr(scan_expr, s->expr, false);
+                    self(self, s->body);
+                    return;
+                case StmtKind::Case:
+                    return;
+                default:
+                    scan_ok = false;
+                    return;
+            }
+        };
+        scan_stmt(scan_stmt, f->body);
+        if (!scan_ok) return bc.failed = true, bc;
+
+        // Pre-assign permanent registers to all params and local Vars so temp registers can be reused per statement!
+        using VarLoc = BcVarLoc;
+        UnorderedMap<Var*, VarLoc> local_vmap;
+        auto& vmap = inline_depth == 0 ? spare->bc_vmap : local_vmap;
+        vmap.clear();
+        bool ok_c = true;
+        auto alloc_perm_reg = [&]() -> u16 { return bc.num_regs++; };
+        auto reg_var = [&](Var* v) {
+            if (!v || v->global) return;
+            if (Var* al = elided(v)) {
+                if (al == v) { ok_c = false; return; }
+                v = al;
+            }
+            if (vmap.find(v) != vmap.end()) return;
+            bool is_ref = v->ty->kind == TypeKind::Ref;
+            bool is_blk = !is_ref && ((var_flags[v] & 1) != 0 || !reg_type(v->ty) || v->ty->is_aggregate());
+            u16 r = alloc_perm_reg();
+            u16 bk = is_blk ? bc.num_blks++ : 0;
+            vmap[v] = {r, bk, is_blk};
+        };
+
+        // Map parameters first
+        for (Var* pv : f->params) {
+            if (pv->ty->is_float() || pv->ty->bitw) return bc.failed = true, bc;
+            reg_var(pv);
+            var_flags[pv] |= 2;
+            const VarLoc& vl = vmap[pv];
+            bc.param_regs.push_back(vl.reg);
+            bc.param_is_blk.push_back(vl.is_blk ? 1 : 0);
+            bc.param_blk_size.push_back(vl.is_blk ? u32(width(pv->ty)) : 0);
+            bc.param_wrap.push_back(pv->ty->kind == TypeKind::Ref ? 7 : wrap_code(pv->ty));
+        }
+        // Pre-register all local/temp Vars collected during scan
+        for (Var* v : seen_vars) reg_var(v);
+        if (!ok_c) return bc.failed = true, bc;
+
+        const u16 perm_regs = bc.num_regs;
+        u16 tmp_reg = perm_regs;
+        auto alloc_reg = [&]() -> u16 {
+            u16 r = tmp_reg++;
+            if (tmp_reg > bc.num_regs) bc.num_regs = tmp_reg;
+            return r;
+        };
+        auto emit = [&](BcInst::Op op, u8 sub, u16 dst, u16 a, u16 b, i64 imm = 0) -> usize {
+            usize idx = bc.code.size();
+            bc.code.push_back({op, sub, dst, a, b, imm});
+            return idx;
+        };
+        auto get_var = [&](Var* v) -> VarLoc {
+            if (Var* al = elided(v)) {
+                if (al == v) {
+                    if (bc.param_regs.empty() || bc.param_is_blk[0]) { ok_c = false; return {0, 0, false}; }
+                    return {bc.param_regs[0], 0, true};
+                }
+                v = al;
+            }
+            auto it = vmap.find(v);
+            if (it != vmap.end()) return it->second;
+            ok_c = false;
+            return {0, 0, false};
+        };
+
+        Vec<Vec<usize>> break_patches, cont_patches;
+        Vec<UnorderedMap<const Stmt*, u32>> switch_cases;
+
+        auto emit_addr = [&](auto&& self_a, auto&& self_e, Expr* e) -> u16 {
+            if (!ok_c || !e) return 0;
+            switch (e->kind) {
+                case ExprKind::Var: {
+                    if (e->var->global) {
+                        u16 r = alloc_reg();
+                        emit(BcInst::GLOBAL_ADDR, 0, r, 0, 0, reinterpret_cast<i64>(e->var));
+                        return r;
+                    }
+                    VarLoc vl = get_var(e->var);
+                    if (e->var->ty->kind == TypeKind::Ref) return vl.reg;
+                    if (!vl.is_blk) { ok_c = false; return 0; }
+                    return vl.reg;
+                }
+                case ExprKind::Deref:
+                    return self_e(self_e, e->a);
+                case ExprKind::Member: {
+                    u16 base = self_a(self_a, self_e, e->a);
+                    if (e->ival == 0) return base;
+                    u16 r = alloc_reg();
+                    emit(BcInst::ADD_IMM, 0, r, base, 0, e->ival);
+                    return r;
+                }
+                case ExprKind::Comma:
+                    self_e(self_e, e->a);
+                    return self_a(self_a, self_e, e->b);
+                case ExprKind::Str: {
+                    u16 r = alloc_reg();
+                    emit(BcInst::STR_ADDR, 0, r, 0, 0, e->ival);
+                    return r;
+                }
+                default:
+                    if (e->ty && e->ty->is_aggregate()) return self_e(self_e, e);
+                    ok_c = false;
+                    return 0;
+            }
+        };
+
+        auto emit_init_list = [&](auto&& self_il, auto&& self_e, u16 base, Type* ty, Expr* list) -> void {
+            const Vec<Expr*>& items = list->cargs();
+            for (usize i = 0; i < items.size() && ok_c; ++i) {
+                Type* et;
+                i64 off;
+                if (ty->kind == TypeKind::Array) {
+                    et = ty->base;
+                    off = i64(i) * et->size;
+                } else if (ty->fields_are_members() && i < ty->sd->fields.size()) {
+                    if (ty->sd->fields[i].bit_width) { ok_c = false; return; }
+                    et = ty->sd->fields[i].ty;
+                    off = ty->sd->fields[i].offset;
+                } else {
+                    ok_c = false;
+                    return;
+                }
+                Expr* a = items[i];
+                u16 dst = base;
+                if (off != 0) {
+                    dst = alloc_reg();
+                    emit(BcInst::ADD_IMM, 0, dst, base, 0, off);
+                }
+                if (a->kind == ExprKind::InitList) {
+                    self_il(self_il, self_e, dst, et, a);
+                } else if (a->kind == ExprKind::Str && et->kind == TypeKind::Array) {
+                    ok_c = false;
+                    return;
+                } else if (et->is_aggregate()) {
+                    if (overlapped_empty(ty, off, et)) self_e(self_e, a);
+                    else {
+                        u16 src = self_e(self_e, a);
+                        emit(BcInst::MEMCOPY, 0, dst, src, 0, i64(et->size));
+                    }
+                } else {
+                    u16 v = self_e(self_e, a);
+                    usize w = width(et);
+                    if (!scalar_width(w)) { ok_c = false; return; }
+                    emit(BcInst::STORE, u8(w), 0, dst, v, 0);
+                }
+            }
+        };
+
+        auto emit_expr = [&](auto&& self, Expr* e) -> u16 {
+            if (!ok_c || !e) return 0;
+            if (is_throw_expr(e)) { emit(BcInst::TRAP, 0, 0, 0, 0); return 0; }
+            switch (e->kind) {
+                case ExprKind::Int: {
+                    u16 r = alloc_reg();
+                    emit(BcInst::CONST, 0, r, 0, 0, e->ival);
+                    return r;
+                }
+                case ExprKind::Str: {
+                    u16 r = alloc_reg();
+                    emit(BcInst::STR_ADDR, 0, r, 0, 0, e->ival);
+                    return r;
+                }
+                case ExprKind::Var: {
+                    if (e->var->global) {
+                        u16 a = alloc_reg();
+                        emit(BcInst::GLOBAL_ADDR, 0, a, 0, 0, reinterpret_cast<i64>(e->var));
+                        if (e->ty->is_aggregate()) return a;
+                        if (!scalar_width(width(e->ty))) { ok_c = false; return 0; }
+                        u16 r = alloc_reg();
+                        emit(BcInst::LOAD, load_code(e->ty), r, a, 0, 0);
+                        return r;
+                    }
+                    VarLoc vl = get_var(e->var);
+                    if (e->var->ty->kind == TypeKind::Ref) return vl.reg;
+                    if (!vl.is_blk) return vl.reg;
+                    if (e->ty->is_aggregate()) return vl.reg;
+                    if (!scalar_width(width(e->ty))) { ok_c = false; return 0; }
+                    u16 r = alloc_reg();
+                    emit(BcInst::LOAD, load_code(e->ty), r, vl.reg, 0, 0);
+                    return r;
+                }
+                case ExprKind::AddrOf:
+                    return emit_addr(emit_addr, self, e->a);
+                case ExprKind::Deref: {
+                    u16 a = self(self, e->a);
+                    if (e->ty->is_aggregate()) return a;
+                    if (!scalar_width(width(e->ty))) { ok_c = false; return 0; }
+                    u16 r = alloc_reg();
+                    emit(BcInst::LOAD, load_code(e->ty), r, a, 0, 0);
+                    return r;
+                }
+                case ExprKind::Member: {
+                    u16 a = emit_addr(emit_addr, self, e->a);
+                    if (e->ty->is_aggregate()) {
+                        if (e->ival == 0) return a;
+                        u16 r = alloc_reg();
+                        emit(BcInst::ADD_IMM, 0, r, a, 0, e->ival);
+                        return r;
+                    }
+                    if (!scalar_width(width(e->ty))) { ok_c = false; return 0; }
+                    u16 r = alloc_reg();
+                    emit(BcInst::LOAD, load_code(e->ty), r, a, 0, e->ival);
+                    return r;
+                }
+                case ExprKind::Cast: {
+                    if (e->ty->kind == TypeKind::Void) { self(self, e->a); return 0; }
+                    if (ptr_to_int(e) || (e->a->ty->is_ptr() != e->ty->is_ptr())) { ok_c = false; return 0; }
+                    u16 v = self(self, e->a);
+                    u8 wc = wrap_code(e->ty);
+                    if (wc == 7) return v;
+                    u16 r = alloc_reg();
+                    emit(BcInst::WRAP, wc, r, v, 0, 0);
+                    return r;
+                }
+                case ExprKind::Neg: {
+                    u16 v = self(self, e->a);
+                    u16 r = alloc_reg();
+                    bool u = uns(e->ty);
+                    if (e->ty->size == 8) emit(u ? BcInst::NEG_U64 : BcInst::NEG_I64, 0, r, v, 0);
+                    else if (e->ty->size == 4) emit(u ? BcInst::NEG_U32 : BcInst::NEG_I32, 0, r, v, 0);
+                    else { emit(BcInst::NEG_U64, 0, r, v, 0); emit(BcInst::WRAP, wrap_code(e->ty), r, r, 0); }
+                    return r;
+                }
+                case ExprKind::BitNot: {
+                    u16 v = self(self, e->a);
+                    u16 r = alloc_reg();
+                    emit(BcInst::BIT_NOT, wrap_code(e->ty), r, v, 0);
+                    return r;
+                }
+                case ExprKind::LogNot: {
+                    if (e->a->ty->is_ptr()) { ok_c = false; return 0; }
+                    u16 v = self(self, e->a);
+                    u16 r = alloc_reg();
+                    emit(BcInst::LOG_NOT, 0, r, v, 0);
+                    return r;
+                }
+                case ExprKind::Comma:
+                    self(self, e->a);
+                    return self(self, e->b);
+                case ExprKind::LogAnd: {
+                    u16 r = alloc_reg();
+                    u16 a = self(self, e->a);
+                    emit(BcInst::CONST, 0, r, 0, 0, 0);
+                    usize jz = emit(BcInst::JZ, 0, 0, a, 0, 0);
+                    u16 b = self(self, e->b);
+                    emit(BcInst::WRAP, 0, r, b, 0);
+                    bc.code[jz].imm = i64(bc.code.size());
+                    return r;
+                }
+                case ExprKind::LogOr: {
+                    u16 r = alloc_reg();
+                    u16 a = self(self, e->a);
+                    emit(BcInst::CONST, 0, r, 0, 0, 1);
+                    usize jnz = emit(BcInst::JNZ, 0, 0, a, 0, 0);
+                    u16 b = self(self, e->b);
+                    emit(BcInst::WRAP, 0, r, b, 0);
+                    bc.code[jnz].imm = i64(bc.code.size());
+                    return r;
+                }
+                case ExprKind::Cond: {
+                    u16 r = alloc_reg();
+                    u16 c = self(self, e->a);
+                    usize jz = emit(BcInst::JZ, 0, 0, c, 0, 0);
+                    u16 t = self(self, e->b);
+                    emit(BcInst::MOV, 0, r, t, 0);
+                    usize jmp = emit(BcInst::JMP, 0, 0, 0, 0, 0);
+                    bc.code[jz].imm = i64(bc.code.size());
+                    u16 fv = self(self, e->c);
+                    emit(BcInst::MOV, 0, r, fv, 0);
+                    bc.code[jmp].imm = i64(bc.code.size());
+                    return r;
+                }
+                case ExprKind::Assign: {
+                    if (e->b->kind == ExprKind::InitList) {
+                        u16 dst = emit_addr(emit_addr, self, e->a);
+                        if (!(e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->a->ty))) {
+                            if (!touch_empty_static(e->a->ty)) emit(BcInst::MEMZERO, 0, dst, 0, 0, i64(e->a->ty->size));
+                            emit_init_list(emit_init_list, self, dst, e->a->ty, e->b);
+                        }
+                        return dst;
+                    }
+                    if (e->ty->is_aggregate()) {
+                        u16 src = self(self, e->b);
+                        u16 dst = emit_addr(emit_addr, self, e->a);
+                        if (!(e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->ty))
+                            && !touch_empty_static(e->ty))
+                            emit(BcInst::MEMCOPY, 0, dst, src, 0, i64(e->ty->size));
+                        return dst;
+                    }
+                    if (e->a->kind == ExprKind::Var && !e->a->var->global) {
+                        VarLoc vl = get_var(e->a->var);
+                        if (!vl.is_blk) {
+                            u16 v = self(self, e->b);
+                            u8 wc = wrap_code(e->a->var->ty);
+                            if (wc == 7) emit(BcInst::MOV, 0, vl.reg, v, 0);
+                            else emit(BcInst::WRAP, wc, vl.reg, v, 0);
+                            return vl.reg;
+                        }
+                    }
+                    u16 v = self(self, e->b);
+                    u16 dst = emit_addr(emit_addr, self, e->a);
+                    usize w = width(e->a->ty);
+                    if (!scalar_width(w)) { ok_c = false; return 0; }
+                    emit(BcInst::STORE, u8(w), 0, dst, v, 0);
+                    return v;
+                }
+                case ExprKind::PreInc:
+                case ExprKind::PostInc: {
+                    bool is_pre = e->kind == ExprKind::PreInc;
+                    auto emit_inc_val = [&](u16 old_r, u16 dst_r) {
+                        if (e->ty->is_ptr()) {
+                            emit(BcInst::PTR_ADD_IMM, 0, dst_r, old_r, 0, e->ival);
+                        } else if (e->ty->size == 8) {
+                            bool sgn = !uns(e->ty) && !e->ty->is_enum;
+                            emit(sgn ? BcInst::ADD_I64_IMM : BcInst::ADD_U64_IMM, 0, dst_r, old_r, 0, e->ival);
+                        } else if (e->ty->size == 4) {
+                            bool sgn = !uns(e->ty) && !e->ty->is_enum;
+                            emit(sgn ? BcInst::ADD_I32_IMM : BcInst::ADD_U32_IMM, 0, dst_r, old_r, 0, e->ival);
+                        } else {
+                            emit(BcInst::ADD_U64_IMM, 0, dst_r, old_r, 0, e->ival);
+                            emit(BcInst::WRAP, wrap_code(e->ty), dst_r, dst_r, 0);
+                        }
+                    };
+                    if (e->a->kind == ExprKind::Var && !e->a->var->global) {
+                        VarLoc vl = get_var(e->a->var);
+                        if (!vl.is_blk) {
+                            u16 ret_r = vl.reg;
+                            if (!is_pre) { ret_r = alloc_reg(); emit(BcInst::MOV, 0, ret_r, vl.reg, 0); }
+                            emit_inc_val(vl.reg, vl.reg);
+                            return ret_r;
+                        }
+                    }
+                    u16 a = emit_addr(emit_addr, self, e->a);
+                    usize w = width(e->ty);
+                    if (!scalar_width(w)) { ok_c = false; return 0; }
+                    u16 old_r = alloc_reg();
+                    emit(BcInst::LOAD, load_code(e->ty), old_r, a, 0, 0);
+                    u16 nv = alloc_reg();
+                    emit_inc_val(old_r, nv);
+                    emit(BcInst::STORE, u8(w), 0, a, nv, 0);
+                    return is_pre ? nv : old_r;
+                }
+                case ExprKind::Call: {
+                    Func* cf = e->fn;
+                    if (!cf || cf->dispatcher || cf->va || cf->ty->variadic || cf->constexpr_kind == 1) { ok_c = false; return 0; }
+                    // Inline __builtin_ctzll directly into bytecode (2 insns in A64 JIT!)
+                    if (cf->runtime && e->cargs().size() == 1 && interner().name(cf->name) == "__builtin_ctzll") {
+                        u16 a0 = self(self, e->cargs()[0]);
+                        u16 r = alloc_reg();
+                        emit(BcInst::CTZ_U64, 0, r, a0, 0);
+                        return r;
+                    }
+                    // Inline recognized leaf calls directly into bytecode (including stdlib methods with NatPlain)!
+                    if (!cf->body && !cf->dispatch_of() && native_id(cf) == NatPlain) parse_body(cf);
+                    if (cf->body && !cf->body_errors) {
+                        if (!adopted) adopt();
+                        if (!spare) spare = new Spare;
+                        Leaf& slot = spare->leaves[(reinterpret_cast<uptr>(cf) >> 4) & (leaf_slots - 1)];
+                        if (slot.f != cf) slot = classify_leaf(cf);
+                        const Vec<Expr*>& cargs = e->cargs();
+                        if (slot.kind != Leaf::None && cargs.size() == cf->params.size()) {
+                            if (slot.kind == Leaf::Const) {
+                                for (Expr* a : cargs) self(self, a);
+                                u16 r = alloc_reg();
+                                emit(BcInst::CONST, 0, r, 0, 0, slot.stride);
+                                return r;
+                            }
+                            if (slot.kind == Leaf::ThisOff) {
+                                u16 a0 = self(self, cargs[0]);
+                                if (slot.off == 0) return a0;
+                                u16 r = alloc_reg();
+                                emit(BcInst::PTR_ADD_IMM, 0, r, a0, 0, slot.off);
+                                return r;
+                            }
+                            if (slot.kind == Leaf::FieldLoad) {
+                                u16 a0 = self(self, cargs[0]);
+                                u16 r = alloc_reg();
+                                emit(BcInst::LOAD, load_code(slot.ty), r, a0, 0, slot.off);
+                                return r;
+                            }
+                            if (slot.kind == Leaf::ArrayIdx) {
+                                u16 a0 = self(self, cargs[0]);
+                                u16 a1 = self(self, cargs[1]);
+                                u8 wc = wrap_code(cf->params[1]->ty);
+                                if (wc != 7) { u16 w1 = alloc_reg(); emit(BcInst::WRAP, wc, w1, a1, 0); a1 = w1; }
+                                if (slot.off != 0) { u16 b0 = alloc_reg(); emit(BcInst::ADD_IMM, 0, b0, a0, 0, slot.off); a0 = b0; }
+                                u16 r = alloc_reg();
+                                emit(BcInst::LEA_IDX, 0, r, a0, a1, slot.stride);
+                                return r;
+                            }
+                            if (slot.kind == Leaf::FieldPtrIdx) {
+                                u16 a0 = self(self, cargs[0]);
+                                u16 a1 = self(self, cargs[1]);
+                                u16 p0 = alloc_reg();
+                                emit(BcInst::LOAD, 7, p0, a0, 0, slot.off);
+                                u8 wc = wrap_code(cf->params[1]->ty);
+                                if (wc != 7) { u16 w1 = alloc_reg(); emit(BcInst::WRAP, wc, w1, a1, 0); a1 = w1; }
+                                u16 r = alloc_reg();
+                                emit(BcInst::LEA_IDX, 0, r, p0, a1, slot.stride);
+                                return r;
+                            }
+                        }
+                    }
+                    // Inline small non-block BcProg callees directly into caller bytecode (eliminates CALL yields in JIT!)
+                    if (inline_depth < 3 && cf != f && cf->body && !cf->body_errors && !cf->runtime
+                        && !cf->dispatch_of() && !cf->ce_memo_yes) {
+                        if (!adopted) adopt();
+                        if (!spare) spare = new Spare;
+                        BcProg* cbc = nullptr;
+                        auto bit = spare->bc_cache.find(cf);
+                        if (bit != spare->bc_cache.end()) {
+                            cbc = bit->second.get();
+                        } else {
+                            auto prog = std::make_unique<BcProg>(compile_bc(cf, inline_depth + 1));
+                            bit = spare->bc_cache.emplace(cf, std::move(prog)).first;
+                            cbc = bit->second.get();
+                            spare->bc_fast[(reinterpret_cast<uptr>(cf) >> 4) & (leaf_slots - 1)] = {cf, cbc};
+                        }
+                        const Vec<Expr*>& cargs = e->cargs();
+                        if (cbc && !cbc->failed && !cbc->has_blks && cbc->switches.empty() && cbc->ret_wrap != 9
+                            && cbc->code.size() <= 64 && cbc->param_regs.size() == cargs.size()) {
+                            Vec<u16> aregs;
+                            aregs.reserve(cargs.size());
+                            for (Expr* a : cargs) aregs.push_back(self(self, a));
+                            u16 res_reg = cbc->ret_wrap == 8 ? 0 : alloc_reg();
+                            u16 reg_base = tmp_reg;
+                            tmp_reg = u16(tmp_reg + cbc->num_regs);
+                            if (tmp_reg > bc.num_regs) bc.num_regs = tmp_reg;
+                            for (usize i = 0; i < aregs.size(); ++i) {
+                                u16 pr = u16(reg_base + cbc->param_regs[i]);
+                                u8 pw = cbc->param_wrap[i];
+                                if (pw == 7) emit(BcInst::MOV, 0, pr, aregs[i], 0);
+                                else emit(BcInst::WRAP, pw, pr, aregs[i], 0);
+                            }
+                            const usize csz = cbc->code.size();
+                            Vec<u32> pc_map(csz + 1, 0);
+                            Vec<Pair<usize, u32>> jmp_patches;
+                            Vec<usize> ret_patches;
+                            for (usize ci = 0; ci < csz; ++ci) {
+                                pc_map[ci] = u32(bc.code.size());
+                                BcInst in = cbc->code[ci];
+                                if (in.op == BcInst::END) break;
+                                bool is_last = (ci + 1 < csz && cbc->code[ci + 1].op == BcInst::END);
+                                if (in.op == BcInst::RET) {
+                                    u16 src = u16(reg_base + in.a);
+                                    if (cbc->ret_wrap != 8) {
+                                        if (cbc->ret_wrap == 7) emit(BcInst::MOV, 0, res_reg, src, 0);
+                                        else emit(BcInst::WRAP, cbc->ret_wrap, res_reg, src, 0);
+                                    }
+                                    if (!is_last) ret_patches.push_back(emit(BcInst::JMP, 0, 0, 0, 0, 0));
+                                    continue;
+                                }
+                                if (in.op == BcInst::RET_VOID) {
+                                    if (!is_last) ret_patches.push_back(emit(BcInst::JMP, 0, 0, 0, 0, 0));
+                                    continue;
+                                }
+                                switch (in.op) {
+                                    case BcInst::CONST: case BcInst::GLOBAL_ADDR: case BcInst::STR_ADDR:
+                                    case BcInst::MEMZERO: case BcInst::CALL:
+                                        in.dst = u16(in.dst + reg_base);
+                                        break;
+                                    case BcInst::MOV: case BcInst::WRAP: case BcInst::ADD_IMM: case BcInst::PTR_ADD_IMM:
+                                    case BcInst::LOAD: case BcInst::MEMCOPY: case BcInst::BIT_NOT:
+                                    case BcInst::AND_IMM: case BcInst::OR_IMM: case BcInst::XOR_IMM:
+                                    case BcInst::SHL_U64_IMM: case BcInst::SHL_U32_IMM:
+                                    case BcInst::SHR_U64_IMM: case BcInst::SHR_U32_IMM:
+                                    case BcInst::SHR_I64_IMM: case BcInst::SHR_I32_IMM:
+                                    case BcInst::ADD_U64_IMM: case BcInst::ADD_U32_IMM:
+                                    case BcInst::ADD_I64_IMM: case BcInst::ADD_I32_IMM:
+                                    case BcInst::NEG_U64: case BcInst::NEG_U32: case BcInst::NEG_I64: case BcInst::NEG_I32:
+                                    case BcInst::LOG_NOT: case BcInst::CTZ_U64:
+                                        in.dst = u16(in.dst + reg_base);
+                                        in.a = u16(in.a + reg_base);
+                                        break;
+                                    case BcInst::STORE:
+                                        in.a = u16(in.a + reg_base);
+                                        in.b = u16(in.b + reg_base);
+                                        break;
+                                    case BcInst::PUSH_ARG: case BcInst::MARK_WRITTEN:
+                                        in.a = u16(in.a + reg_base);
+                                        break;
+                                    case BcInst::JMP:
+                                        jmp_patches.push_back({bc.code.size(), u32(in.imm)});
+                                        break;
+                                    case BcInst::JZ: case BcInst::JNZ:
+                                        in.a = u16(in.a + reg_base);
+                                        jmp_patches.push_back({bc.code.size(), u32(in.imm)});
+                                        break;
+                                    case BcInst::TRAP:
+                                        break;
+                                    default:
+                                        in.dst = u16(in.dst + reg_base);
+                                        in.a = u16(in.a + reg_base);
+                                        in.b = u16(in.b + reg_base);
+                                        break;
+                                }
+                                bc.code.push_back(in);
+                            }
+                            usize exit_pc = bc.code.size();
+                            pc_map[csz] = u32(exit_pc);
+                            for (auto& [at, tgt] : jmp_patches) bc.code[at].imm = i64(pc_map[tgt]);
+                            for (usize rp : ret_patches) bc.code[rp].imm = i64(exit_pc);
+                            tmp_reg = reg_base;
+                            return res_reg;
+                        }
+                    }
+                    const Vec<Expr*>& cargs = e->cargs();
+                    Vec<u16> aregs;
+                    aregs.reserve(cargs.size());
+                    for (Expr* a : cargs) aregs.push_back(self(self, a));
+                    for (u16 ar : aregs) emit(BcInst::PUSH_ARG, 0, 0, ar, 0);
+                    u16 r = alloc_reg();
+                    emit(BcInst::CALL, 0, r, u16(cargs.size()), 0, reinterpret_cast<i64>(cf));
+                    return r;
+                }
+                default:
+                    if (e->kind >= ExprKind::Add && e->kind <= ExprKind::Ge) {
+                        bool cmp = e->kind >= ExprKind::Eq && e->kind <= ExprKind::Ge;
+                        Type* ot = cmp ? e->a->ty : e->ty;
+                        if ((cmp && (from_ptr(e->a) || from_ptr(e->b))) || (e->kind == ExprKind::Sub && from_ptr(e->a))) {
+                            ok_c = false;
+                            return 0;
+                        }
+                        Expr* eb = count_or_b(e);
+                        Type *ta = e->a->ty, *tb = e->b->ty;
+                        bool u = uns(ta) || (tb != ta && uns(tb));
+                        // Immediate fast paths (eliminate CONST + binop!)
+                        if (!ot->is_ptr() && !ta->is_ptr() && !tb->is_ptr() && eb->kind == ExprKind::Int && !eb->ty->is_float()) {
+                            i64 imm = eb->ival;
+                            if (e->kind == ExprKind::BitAnd) {
+                                u16 ra = self(self, e->a); u16 r = alloc_reg();
+                                emit(BcInst::AND_IMM, wrap_code(e->ty), r, ra, 0, imm); return r;
+                            }
+                            if (e->kind == ExprKind::BitOr) {
+                                u16 ra = self(self, e->a); u16 r = alloc_reg();
+                                emit(BcInst::OR_IMM, wrap_code(e->ty), r, ra, 0, imm); return r;
+                            }
+                            if (e->kind == ExprKind::BitXor) {
+                                u16 ra = self(self, e->a); u16 r = alloc_reg();
+                                emit(BcInst::XOR_IMM, wrap_code(e->ty), r, ra, 0, imm); return r;
+                            }
+                            if (e->kind == ExprKind::Add && (e->ty->size == 4 || e->ty->size == 8)) {
+                                u16 ra = self(self, e->a); u16 r = alloc_reg();
+                                emit(e->ty->size == 8 ? (u ? BcInst::ADD_U64_IMM : BcInst::ADD_I64_IMM)
+                                                      : (u ? BcInst::ADD_U32_IMM : BcInst::ADD_I32_IMM), 0, r, ra, 0, imm);
+                                return r;
+                            }
+                            if (e->kind == ExprKind::Shl && u && (e->ty->size == 4 || e->ty->size == 8) && u64(imm) < e->ty->size * 8) {
+                                u16 ra = self(self, e->a); u16 r = alloc_reg();
+                                emit(e->ty->size == 4 ? BcInst::SHL_U32_IMM : BcInst::SHL_U64_IMM, 0, r, ra, 0, imm);
+                                return r;
+                            }
+                            if (e->kind == ExprKind::Shr && (e->ty->size == 4 || e->ty->size == 8) && u64(imm) < e->ty->size * 8) {
+                                u16 ra = self(self, e->a); u16 r = alloc_reg();
+                                emit(e->ty->size == 4 ? (u ? BcInst::SHR_U32_IMM : BcInst::SHR_I32_IMM)
+                                                      : (u ? BcInst::SHR_U64_IMM : BcInst::SHR_I64_IMM), 0, r, ra, 0, imm);
+                                return r;
+                            }
+                        }
+                        u16 ra = self(self, e->a);
+                        u16 rb = self(self, eb);
+                        u16 r = alloc_reg();
+                        if (ot->is_ptr() || e->a->ty->is_ptr() || e->b->ty->is_ptr()) {
+                            switch (e->kind) {
+                                case ExprKind::Add:
+                                    emit(BcInst::PTR_ADD, 0, r, e->a->ty->is_ptr() ? ra : rb, e->a->ty->is_ptr() ? rb : ra);
+                                    return r;
+                                case ExprKind::Sub:
+                                    emit(e->a->ty->is_ptr() && e->b->ty->is_ptr() ? BcInst::PTR_DIFF : BcInst::PTR_SUB, 0, r, ra, rb);
+                                    return r;
+                                case ExprKind::Eq: emit(BcInst::EQ, 0, r, ra, rb); return r;
+                                case ExprKind::Ne: emit(BcInst::NE, 0, r, ra, rb); return r;
+                                default: ok_c = false; return 0;
+                            }
+                        }
+                        switch (e->kind) {
+                            case ExprKind::BitAnd: emit(BcInst::BIT_AND, wrap_code(e->ty), r, ra, rb); return r;
+                            case ExprKind::BitOr:  emit(BcInst::BIT_OR,  wrap_code(e->ty), r, ra, rb); return r;
+                            case ExprKind::BitXor: emit(BcInst::BIT_XOR, wrap_code(e->ty), r, ra, rb); return r;
+                            case ExprKind::Eq: emit(BcInst::EQ, 0, r, ra, rb); return r;
+                            case ExprKind::Ne: emit(BcInst::NE, 0, r, ra, rb); return r;
+                            case ExprKind::Lt: emit(u ? BcInst::LT_U : BcInst::LT_S, ta->size == 4 && u ? 4 : 8, r, ra, rb); return r;
+                            case ExprKind::Le: emit(u ? BcInst::LE_U : BcInst::LE_S, ta->size == 4 && u ? 4 : 8, r, ra, rb); return r;
+                            case ExprKind::Gt: emit(u ? BcInst::GT_U : BcInst::GT_S, ta->size == 4 && u ? 4 : 8, r, ra, rb); return r;
+                            case ExprKind::Ge: emit(u ? BcInst::GE_U : BcInst::GE_S, ta->size == 4 && u ? 4 : 8, r, ra, rb); return r;
+                            case ExprKind::Add:
+                            case ExprKind::Sub:
+                            case ExprKind::Mul: {
+                                if (e->ty->size == 8) {
+                                    emit(e->kind == ExprKind::Add ? (u ? BcInst::ADD_U64 : BcInst::ADD_I64)
+                                         : e->kind == ExprKind::Sub ? (u ? BcInst::SUB_U64 : BcInst::SUB_I64)
+                                         : (u ? BcInst::MUL_U64 : BcInst::MUL_I64), 0, r, ra, rb);
+                                } else if (e->ty->size == 4) {
+                                    emit(e->kind == ExprKind::Add ? (u ? BcInst::ADD_U32 : BcInst::ADD_I32)
+                                         : e->kind == ExprKind::Sub ? (u ? BcInst::SUB_U32 : BcInst::SUB_I32)
+                                         : (u ? BcInst::MUL_U32 : BcInst::MUL_I32), 0, r, ra, rb);
+                                } else {
+                                    emit(e->kind == ExprKind::Add ? BcInst::ADD_U64
+                                         : e->kind == ExprKind::Sub ? BcInst::SUB_U64 : BcInst::MUL_U64, 0, r, ra, rb);
+                                    emit(BcInst::WRAP, wrap_code(e->ty), r, r, 0);
+                                }
+                                return r;
+                            }
+                            case ExprKind::Div:
+                            case ExprKind::Rem:
+                                if (e->ty->size == 8)
+                                    emit(e->kind == ExprKind::Div ? (u ? BcInst::DIV_U64 : BcInst::DIV_I64)
+                                                                  : (u ? BcInst::REM_U64 : BcInst::REM_I64), 0, r, ra, rb);
+                                else if (e->ty->size == 4)
+                                    emit(e->kind == ExprKind::Div ? (u ? BcInst::DIV_U32 : BcInst::DIV_I32)
+                                                                  : (u ? BcInst::REM_U32 : BcInst::REM_I32), 0, r, ra, rb);
+                                else { ok_c = false; return 0; }
+                                return r;
+                            case ExprKind::Shl:
+                                if (u && (e->ty->size == 4 || e->ty->size == 8)) {
+                                    emit(e->ty->size == 4 ? BcInst::SHL_U32 : BcInst::SHL_U64, 0, r, ra, rb);
+                                    return r;
+                                }
+                                ok_c = false;
+                                return 0;
+                            case ExprKind::Shr:
+                                if (e->ty->size == 4 || e->ty->size == 8) {
+                                    emit(e->ty->size == 4 ? (u ? BcInst::SHR_U32 : BcInst::SHR_I32)
+                                                          : (u ? BcInst::SHR_U64 : BcInst::SHR_I64), 0, r, ra, rb);
+                                    return r;
+                                }
+                                ok_c = false;
+                                return 0;
+                            default: ok_c = false; return 0;
+                        }
+                    }
+                    ok_c = false;
+                    return 0;
+            }
+        };
+
+        auto emit_stmt = [&](auto&& self, Stmt* s) -> void {
+            if (!ok_c || !s) return;
+            tmp_reg = perm_regs;
+            switch (s->kind) {
+                case StmtKind::Empty: return;
+                case StmtKind::Block:
+                    for (Stmt* c : s->clist()) self(self, c);
+                    return;
+                case StmtKind::Expr:
+                    if (s->expr) emit_expr(emit_expr, s->expr);
+                    return;
+                case StmtKind::Decl: {
+                    if (s->var && elided(s->var)) {
+                        if (s->expr && (s->expr->kind == ExprKind::InitList || s->expr->kind == ExprKind::Str)) {
+                            ok_c = false;
+                            return;
+                        }
+                        if (s->expr && s->var->ty->is_aggregate()) {
+                            VarLoc vl = get_var(s->var);
+                            emit(BcInst::MARK_WRITTEN, 0, 0, vl.reg, 0);
+                        }
+                        if (s->expr) emit_expr(emit_expr, s->expr);
+                    } else if (s->var) {
+                        Var* v = s->var;
+                        Expr* x = s->expr;
+                        VarLoc vl = get_var(v);
+                        if (!vl.is_blk) {
+                            if (x && x->kind == ExprKind::Assign && x->a->kind == ExprKind::Var && x->a->var == v) {
+                                u16 val = emit_expr(emit_expr, x->b);
+                                u8 wc = wrap_code(v->ty);
+                                if (wc == 7) emit(BcInst::MOV, 0, vl.reg, val, 0);
+                                else emit(BcInst::WRAP, wc, vl.reg, val, 0);
+                            } else {
+                                if (x) emit_expr(emit_expr, x);
+                            }
+                        } else {
+                            var_flags[v] |= 2;
+                            bool mark_uninit = !x && (v->ty->is_arith() || v->ty->is_ptr()) && s->clist().empty();
+                            emit(BcInst::DECL_BLK, mark_uninit ? 1 : 0, vl.reg, vl.blk, 0, i64(width(v->ty)));
+                            if (x && x->kind == ExprKind::InitList) {
+                                emit_init_list(emit_init_list, emit_expr, vl.reg, v->ty, x);
+                            } else if (x && x->kind == ExprKind::Str && v->ty->kind == TypeKind::Array) {
+                                ok_c = false;
+                                return;
+                            } else if (x) {
+                                emit_expr(emit_expr, x);
+                            }
+                        }
+                    }
+                    for (Stmt* c : s->clist()) self(self, c);
+                    return;
+                }
+                case StmtKind::Return:
+                    if (s->expr) {
+                        u16 r = emit_expr(emit_expr, s->expr);
+                        emit(BcInst::RET, 0, 0, r, 0);
+                    } else {
+                        emit(BcInst::RET_VOID, 0, 0, 0, 0);
+                    }
+                    return;
+                case StmtKind::If: {
+                    u16 c = emit_expr(emit_expr, s->expr);
+                    usize jz = emit(BcInst::JZ, 0, 0, c, 0, 0);
+                    self(self, s->body);
+                    if (s->els) {
+                        usize jmp = emit(BcInst::JMP, 0, 0, 0, 0, 0);
+                        bc.code[jz].imm = i64(bc.code.size());
+                        self(self, s->els);
+                        bc.code[jmp].imm = i64(bc.code.size());
+                    } else {
+                        bc.code[jz].imm = i64(bc.code.size());
+                    }
+                    return;
+                }
+                case StmtKind::For:
+                case StmtKind::While:
+                case StmtKind::DoWhile: {
+                    if (s->kind == StmtKind::For && s->init) self(self, s->init);
+                    break_patches.emplace_back();
+                    cont_patches.emplace_back();
+                    usize loop_top = bc.code.size();
+                    usize exit_jz = ~usize{0};
+                    if (s->kind != StmtKind::DoWhile && s->expr) {
+                        u16 c = emit_expr(emit_expr, s->expr);
+                        exit_jz = emit(BcInst::JZ, 0, 0, c, 0, 0);
+                    }
+                    self(self, s->body);
+                    usize cont_target = bc.code.size();
+                    for (usize p : cont_patches.back()) bc.code[p].imm = i64(cont_target);
+                    if (s->step) emit_expr(emit_expr, s->step);
+                    if (s->kind == StmtKind::DoWhile && s->expr) {
+                        u16 c = emit_expr(emit_expr, s->expr);
+                        emit(BcInst::JNZ, 0, 0, c, 0, i64(loop_top));
+                    } else {
+                        emit(BcInst::JMP, 0, 0, 0, 0, i64(loop_top));
+                    }
+                    usize exit_pc = bc.code.size();
+                    if (exit_jz != ~usize{0}) bc.code[exit_jz].imm = i64(exit_pc);
+                    for (usize p : break_patches.back()) bc.code[p].imm = i64(exit_pc);
+                    break_patches.pop_back();
+                    cont_patches.pop_back();
+                    return;
+                }
+                case StmtKind::Break:
+                    if (break_patches.empty()) { ok_c = false; return; }
+                    break_patches.back().push_back(emit(BcInst::JMP, 0, 0, 0, 0, 0));
+                    return;
+                case StmtKind::Continue:
+                    if (cont_patches.empty()) { ok_c = false; return; }
+                    cont_patches.back().push_back(emit(BcInst::JMP, 0, 0, 0, 0, 0));
+                    return;
+                case StmtKind::Case:
+                    if (switch_cases.empty()) { ok_c = false; return; }
+                    switch_cases.back()[s] = u32(bc.code.size());
+                    return;
+                case StmtKind::Switch: {
+                    u16 v = emit_expr(emit_expr, s->expr);
+                    usize sw_idx = bc.switches.size();
+                    bc.switches.emplace_back();
+                    emit(BcInst::SWITCH, 0, 0, v, 0, i64(sw_idx));
+                    break_patches.emplace_back();
+                    switch_cases.emplace_back();
+                    self(self, s->body);
+                    u32 exit_pc = u32(bc.code.size());
+                    for (usize p : break_patches.back()) bc.code[p].imm = i64(exit_pc);
+                    break_patches.pop_back();
+                    auto cmap = std::move(switch_cases.back());
+                    switch_cases.pop_back();
+                    BcSwitch& sw = bc.switches[sw_idx];
+                    sw.exit_pc = exit_pc;
+                    sw.is_64 = s->expr->ty->size == 8;
+                    auto key = [&](const Stmt* c) { return sw.is_64 ? c->case_value : i64{i32(c->case_value)}; };
+                    i64 lo = INT64_MAX, hi = INT64_MIN;
+                    usize n = 0;
+                    for (const Stmt* c : s->clist()) {
+                        auto it = cmap.find(c);
+                        if (it == cmap.end()) { ok_c = false; return; }
+                        if (!c->is_default) lo = min(lo, key(c)), hi = std::max(hi, key(c)), ++n;
+                    }
+                    bool dense = n && u64(hi) - u64(lo) < 4 * n + 32;
+                    if (dense) sw.low = lo, sw.dense.assign(usize(hi - lo) + 1, ~0u);
+                    for (const Stmt* c : s->clist()) {
+                        u32 pc_t = cmap[c];
+                        if (c->is_default) {
+                            if (sw.dflt_pc == ~0u) sw.dflt_pc = pc_t;
+                        } else if (dense) {
+                            sw.dense[usize(key(c) - lo)] = pc_t;
+                        } else {
+                            sw.sparse.push_back({key(c), pc_t});
+                        }
+                    }
+                    return;
+                }
+                default:
+                    ok_c = false;
+                    return;
+            }
+        };
+
+        emit_stmt(emit_stmt, f->body);
+        if (!ok_c) return bc.failed = true, bc;
+        // Pre-allocate undeclared block-backed temporaries on function entry
+        for (auto& [v, vl] : vmap) {
+            if (vl.is_blk && (var_flags[v] & 2) == 0) {
+                if (v->const_agg || v->const_init || !v->is_temp) return bc.failed = true, bc;
+                bc.entry_blks.push_back({vl.reg, u32(width(v->ty))});
+            }
+        }
+        bc.has_blks = bc.num_blks > 0 || !bc.entry_blks.empty();
+        bc.ret_wrap = rt->is_aggregate() ? 9 : rt->kind == TypeKind::Void ? 8 : rt->is_integer() ? wrap_code(rt) : 7;
+        emit(BcInst::END, 0, 0, 0, 0, 0);
+        return bc;
+    }
+    bool touch_empty_static(Type* t) const { return t->is_struct() && t->size && p->empty_class(t); }
+    [[gnu::always_inline]] i64 in_object_bc(i64 base, i64 r) {
+        u64 blk = blk_of(base);
+        if (blk >= mem.size() || !mem[blk].size || !user_ub()) return r;
+        i64 off = i64(u64(r) - u64(ptr_of(u32(blk), 0)));
+        if (blk_of(r) == blk && off >= 0 && off <= i64(mem[blk].size)) return r;
+        return hard_fail(), 0;
+    }
+#if defined(__aarch64__) && defined(__APPLE__)
+    struct JitCtx {
+        i64* regs;          // +0
+        ConstEval* ev;      // +8
+        u32* blks;          // +16
+        Blk* mem_p;         // +24
+        usize mem_n;        // +32
+        long steps;         // +40
+        i64 ret;            // +48
+        Func* cur_fn;       // +56
+        u64 ub;             // +64
+        void* resume;       // +72
+        const BcInst* req;  // +80
+        u64 req_kind;       // +88 (0=op_helper, 1=load_slow, 2=store_slow, 3=note_holder)
+        i64 req_a;          // +96
+        i64 req_b;          // +104
+        u64 req_c;          // +112
+        u64 nargs;          // +120
+        i64 args[16];       // +128
+    };
+    using JitFn = int (*)(JitCtx*, void*);
+
+    static int jit_dispatch(JitCtx* ctx) {
+        switch (ctx->req_kind) {
+            case 0: return jit_op_helper(ctx, ctx->req);
+            case 1: return jit_load_slow(ctx, ctx->req_a, ctx->req_c, u64(ctx->req_b));
+            case 2: return jit_store_slow(ctx, ctx->req_a, ctx->req_b, ctx->req_c);
+            case 3: jit_note_holder(ctx, ctx->req_a, ctx->req_b); return 0;
+            default: return 1;
+        }
+    }
+
+    static int jit_load_slow(JitCtx* ctx, i64 ptr, u64 sub, u64 dst) {
+        ConstEval* ev = ctx->ev;
+        ev->steps = ctx->steps;
+        usize n = load_width(u8(sub));
+        u8* q = ev->at_slow(ptr, n, false);
+        ctx->mem_p = ev->mem.data();
+        ctx->mem_n = ev->mem.size();
+        ctx->steps = ev->steps;
+        if (!q) return 1;
+        u64 raw = 0;
+        switch (n) {
+            case 1: raw = q[0]; break;
+            case 2: { u16 x; std::memcpy(&x, q, 2); raw = x; break; }
+            case 4: { u32 x; std::memcpy(&x, q, 4); raw = x; break; }
+            default: std::memcpy(&raw, q, 8); break;
+        }
+        ctx->regs[dst] = wrap_fast(i64(raw), u8(sub));
+        return 0;
+    }
+    static int jit_store_slow(JitCtx* ctx, i64 ptr, i64 v, u64 n) {
+        ConstEval* ev = ctx->ev;
+        ev->steps = ctx->steps;
+        if (n == target_ptr_size) ev->note_holder(ptr, v);
+        u8* q = ev->at_slow(ptr, usize(n), true);
+        ctx->mem_p = ev->mem.data();
+        ctx->mem_n = ev->mem.size();
+        ctx->steps = ev->steps;
+        if (!q) return 1;
+        switch (n) {
+            case 1: *q = u8(v); break;
+            case 2: { u16 x = u16(v); std::memcpy(q, &x, 2); break; }
+            case 4: { u32 x = u32(v); std::memcpy(q, &x, 4); break; }
+            default: std::memcpy(q, &v, 8); break;
+        }
+        return 0;
+    }
+    static int jit_op_helper(JitCtx* ctx, const BcInst* in) {
+        ConstEval* ev = ctx->ev;
+        i64* regs = ctx->regs;
+        ev->steps = ctx->steps;
+        const bool ub = ctx->ub != 0;
+        int rc = 0;
+        switch (in->op) {
+            case BcInst::DECL_BLK: {
+                u32 b = ctx->blks[in->a];
+                usize n = std::max<usize>(usize(in->imm), 1);
+                if (b != ~0u && ev->mem[b].size == n) {
+                    Blk& B = ev->mem[b];
+                    u8* q = B.borrowed ? ev->alloc(ev->stack, B.size) : B.p;
+                    if (!q) { ev->limit("4 GiB of objects"); rc = 1; break; }
+                    Blk fresh;
+                    fresh.p = q, fresh.size = B.size, fresh.holder = B.holder, fresh.bits = B.bits && !B.borrowed;
+                    B = fresh;
+                    std::memset(q, 0, B.size);
+                } else {
+                    b = ev->new_block(usize(in->imm));
+                    if (!ev->ok) { rc = 1; break; }
+                    ctx->blks[in->a] = b;
+                }
+                if (in->sub) ev->mem[b].check_init = true;
+                regs[in->dst] = ptr_of(b, 0);
+                break;
+            }
+            case BcInst::MARK_WRITTEN: {
+                u64 blk = blk_of(regs[in->a]);
+                if (blk < ev->mem.size()) ev->mem[blk].written = true;
+                break;
+            }
+            case BcInst::GLOBAL_ADDR:
+                regs[in->dst] = ev->var_addr(reinterpret_cast<Var*>(in->imm));
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::STR_ADDR:
+                regs[in->dst] = ev->str_addr(in->imm);
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::PTR_ADD_IMM:
+                regs[in->dst] = ev->in_object_bc(regs[in->a], i64(u64(regs[in->a]) + u64(in->imm)));
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::PTR_ADD:
+                regs[in->dst] = ev->in_object_bc(regs[in->a], i64(u64(regs[in->a]) + u64(regs[in->b])));
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::PTR_SUB:
+                regs[in->dst] = ev->in_object_bc(regs[in->a], i64(u64(regs[in->a]) - u64(regs[in->b])));
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::PTR_DIFF:
+                if ((regs[in->a] ^ regs[in->b]) >> 32) { ev->fail(); rc = 1; break; }
+                regs[in->dst] = i64(u64(regs[in->a]) - u64(regs[in->b]));
+                break;
+            case BcInst::LEA_IDX: {
+                i64 delta;
+                if (in->imm == 1) delta = regs[in->b];
+                else if (__builtin_mul_overflow(regs[in->b], in->imm, &delta)) { ev->fail(); rc = 1; break; }
+                regs[in->dst] = ev->in_object_bc(regs[in->a], i64(u64(regs[in->a]) + u64(delta)));
+                if (!ev->ok) rc = 1;
+                break;
+            }
+            case BcInst::MEMCOPY:
+                ev->copy(regs[in->dst], regs[in->a], usize(in->imm));
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::MEMZERO:
+                ev->zero(regs[in->dst], usize(in->imm));
+                if (!ev->ok) rc = 1;
+                break;
+            case BcInst::ADD_I64: {
+                i64 r;
+                if (__builtin_add_overflow(regs[in->a], regs[in->b], &r) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = r;
+                break;
+            }
+            case BcInst::SUB_I64: {
+                i64 r;
+                if (__builtin_sub_overflow(regs[in->a], regs[in->b], &r) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = r;
+                break;
+            }
+            case BcInst::MUL_I64: {
+                i64 r;
+                if (__builtin_mul_overflow(regs[in->a], regs[in->b], &r) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = r;
+                break;
+            }
+            case BcInst::ADD_I32: {
+                i64 r;
+                if ((__builtin_add_overflow(regs[in->a], regs[in->b], &r) || r != i32(r)) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(r));
+                break;
+            }
+            case BcInst::SUB_I32: {
+                i64 r;
+                if ((__builtin_sub_overflow(regs[in->a], regs[in->b], &r) || r != i32(r)) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(r));
+                break;
+            }
+            case BcInst::MUL_I32: {
+                i64 r;
+                if ((__builtin_mul_overflow(regs[in->a], regs[in->b], &r) || r != i32(r)) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(r));
+                break;
+            }
+            case BcInst::ADD_I64_IMM: {
+                i64 r;
+                if (__builtin_add_overflow(regs[in->a], in->imm, &r) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = r;
+                break;
+            }
+            case BcInst::ADD_I32_IMM: {
+                i64 r;
+                if ((__builtin_add_overflow(regs[in->a], in->imm, &r) || r != i32(r)) && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(r));
+                break;
+            }
+            case BcInst::DIV_U64:
+                if (!regs[in->b]) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u64(regs[in->a]) / u64(regs[in->b]));
+                break;
+            case BcInst::REM_U64:
+                if (!regs[in->b]) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u64(regs[in->a]) % u64(regs[in->b]));
+                break;
+            case BcInst::DIV_U32:
+                if (!u32(regs[in->b])) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u32(regs[in->a]) / u32(regs[in->b]));
+                break;
+            case BcInst::REM_U32:
+                if (!u32(regs[in->b])) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u32(regs[in->a]) % u32(regs[in->b]));
+                break;
+            case BcInst::DIV_I64:
+                if (!regs[in->b] || (regs[in->a] == INT64_MIN && regs[in->b] == -1)) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = regs[in->a] / regs[in->b];
+                break;
+            case BcInst::REM_I64:
+                if (!regs[in->b] || (regs[in->a] == INT64_MIN && regs[in->b] == -1)) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = regs[in->a] % regs[in->b];
+                break;
+            case BcInst::DIV_I32:
+                if (!i32(regs[in->b]) || (i32(regs[in->a]) == INT32_MIN && i32(regs[in->b]) == -1)) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(regs[in->a]) / i32(regs[in->b]));
+                break;
+            case BcInst::REM_I32:
+                if (!i32(regs[in->b]) || (i32(regs[in->a]) == INT32_MIN && i32(regs[in->b]) == -1)) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(regs[in->a]) % i32(regs[in->b]));
+                break;
+            case BcInst::SHL_U64:
+                if (u64(regs[in->b]) >= 64) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u64(regs[in->a]) << u32(regs[in->b]));
+                break;
+            case BcInst::SHL_U32:
+                if (u64(regs[in->b]) >= 32) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u32(regs[in->a]) << u32(regs[in->b]));
+                break;
+            case BcInst::SHR_U64:
+                if (u64(regs[in->b]) >= 64) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u64(regs[in->a]) >> u32(regs[in->b]));
+                break;
+            case BcInst::SHR_U32:
+                if (u64(regs[in->b]) >= 32) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(u32(regs[in->a]) >> u32(regs[in->b]));
+                break;
+            case BcInst::SHR_I64:
+                if (u64(regs[in->b]) >= 64) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = regs[in->a] >> u32(regs[in->b]);
+                break;
+            case BcInst::SHR_I32:
+                if (u64(regs[in->b]) >= 32) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(regs[in->a]) >> u32(regs[in->b]));
+                break;
+            case BcInst::NEG_I64:
+                if (regs[in->a] == INT64_MIN && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(0 - u64(regs[in->a]));
+                break;
+            case BcInst::NEG_I32:
+                if (i32(regs[in->a]) == INT32_MIN && ub) { ev->hard_fail(); rc = 1; break; }
+                regs[in->dst] = i64(i32(0 - u32(regs[in->a])));
+                break;
+            case BcInst::PUSH_ARG:
+                if (ctx->nargs) {
+                    for (u64 k = 0; k < ctx->nargs; ++k) ev->argstack.push_back(ctx->args[k]);
+                    ctx->nargs = 0;
+                }
+                ev->argstack.push_back(regs[in->a]);
+                break;
+            case BcInst::CALL: {
+                if (ctx->nargs) {
+                    for (u64 k = 0; k < ctx->nargs; ++k) ev->argstack.push_back(ctx->args[k]);
+                    ctx->nargs = 0;
+                }
+                if (ev->depth >= eval_max_call_depth) {
+                    ev->limit("calls nested 512 deep (the limit is fixed: -fconstexpr-depth= has no effect)");
+                    rc = 1;
+                    break;
+                }
+                if ((ev->steps += 4) > max_steps) { ev->step_limit(); rc = 1; break; }
+                usize cbase = ev->argstack.size() - in->a;
+                Func* cf = reinterpret_cast<Func*>(in->imm);
+                BcFast& bf = ev->spare->bc_fast[(reinterpret_cast<uptr>(cf) >> 4) & (leaf_slots - 1)];
+                if (bf.f == cf && bf.bc && !bf.bc->failed && bf.bc->ret_wrap != 9 && !cf->ce_memo_yes
+                    && cf->params.size() == in->a) {
+                    BcProg* cbc = bf.bc;
+                    usize cstart = ev->mem.size(), saved_start = ev->frame_start;
+                    ev->frame_start = cstart;
+                    ++ev->depth;
+                    ev->deepest = std::max(ev->deepest, ev->depth);
+                    ev->cur_fn = cf;
+                    Flow fl = ev->run_bc(*cbc, cbase, cf);
+                    ev->cur_fn = ctx->cur_fn;
+                    ev->frame_start = saved_start;
+                    --ev->depth;
+                    ev->argstack.resize(cbase);
+                    if (!ev->ok) { rc = 1; break; }
+                    if (ev->mem.size() > cstart) ev->reclaim(cstart, cf->ty->base, ev->ret);
+                    if (cbc->ret_wrap == 8) {
+                        regs[in->dst] = 0;
+                    } else {
+                        if (fl != Ret) { ev->off_end = true; ev->fail(); rc = 1; break; }
+                        regs[in->dst] = cbc->ret_wrap == 7 ? ev->ret : wrap_fast(ev->ret, cbc->ret_wrap);
+                    }
+                    break;
+                }
+                regs[in->dst] = ev->call_with(nullptr, cf, cbase);
+                ev->argstack.resize(cbase);
+                if (!ev->ok) rc = 1;
+                break;
+            }
+            case BcInst::TRAP:
+                ev->hard_fail();
+                rc = 1;
+                break;
+            default:
+                ev->fail();
+                rc = 1;
+                break;
+        }
+        ctx->mem_p = ev->mem.data();
+        ctx->mem_n = ev->mem.size();
+        ctx->steps = ev->steps;
+        return rc;
+    }
+    static void jit_note_holder(JitCtx* ctx, i64 ptr, i64 v) {
+        ctx->ev->note_holder(ptr, v);
+    }
+
+    [[gnu::noinline]] void jit_bc(BcProg& bc) {
+        bc.jit_tried = true;
+        if (bc.num_regs > 4000 || bc.code.size() > 8192) return;
+        static_assert(sizeof(Blk) == 32);
+        static_assert(offsetof(Blk, p) == 0 && offsetof(Blk, size) == 8 && offsetof(Blk, filled) == 12);
+        static_assert(offsetof(Blk, check_init) == 20 && offsetof(Blk, written) == 21 && offsetof(Blk, opaque) == 22);
+        static_assert(offsetof(Blk, frozen) == 25 && offsetof(Blk, partial) == 29);
+        static_assert(offsetof(JitCtx, regs) == 0 && offsetof(JitCtx, blks) == 16 && offsetof(JitCtx, mem_p) == 24);
+        static_assert(offsetof(JitCtx, mem_n) == 32 && offsetof(JitCtx, steps) == 40 && offsetof(JitCtx, ret) == 48);
+        static_assert(offsetof(JitCtx, resume) == 72 && offsetof(JitCtx, req) == 80 && offsetof(JitCtx, req_kind) == 88);
+        static_assert(offsetof(JitCtx, req_a) == 96 && offsetof(JitCtx, req_b) == 104 && offsetof(JitCtx, req_c) == 112);
+        static_assert(offsetof(JitCtx, nargs) == 120 && offsetof(JitCtx, args) == 128);
+        Vec<u32> c;
+        c.reserve(bc.code.size() * 6 + 64);
+        auto E = [&](u32 w) { c.push_back(w); };
+        auto mov_imm = [&](u32 rd, u64 v) {
+            if (v == 0) { E(0xD2800000u | rd); return; }
+            bool first = true;
+            for (u32 hw = 0; hw < 4; ++hw) {
+                u32 part = u32((v >> (hw * 16)) & 0xFFFFu);
+                if (part || (hw == 0 && v == 0)) {
+                    E((first ? 0xD2800000u : 0xF2800000u) | (hw << 21) | (part << 5) | rd);
+                    first = false;
+                }
+            }
+        };
+        auto ldr_reg = [&](u32 rt, u16 vr) {
+            u32 off = u32(vr) * 8;
+            if (off < 32768) E(0xF9400000u | ((off >> 3) << 10) | (20u << 5) | rt);
+            else { mov_imm(15, off); E(0xF8606800u | (15u << 16) | (20u << 5) | rt); }
+        };
+        auto str_reg = [&](u32 rt, u16 vr) {
+            u32 off = u32(vr) * 8;
+            if (off < 32768) E(0xF9000000u | ((off >> 3) << 10) | (20u << 5) | rt);
+            else { mov_imm(15, off); E(0xF8206800u | (15u << 16) | (20u << 5) | rt); }
+        };
+        auto emit_wrap = [&](u32 rd, u8 wc) {
+            switch (wc) {
+                case 0: E(0xF100001Fu | (rd << 5)); E(0x9A9F07E0u | (0u << 12) | rd); break; // cmp rd,#0; cset rd,ne
+                case 1: E(0x93401C00u | (rd << 5) | rd); break; // sxtb
+                case 2: E(0x53001C00u | (rd << 5) | rd); break; // uxtb
+                case 3: E(0x93403C00u | (rd << 5) | rd); break; // sxth
+                case 4: E(0x53003C00u | (rd << 5) | rd); break; // uxth
+                case 5: E(0x93407C00u | (rd << 5) | rd); break; // sxtw
+                case 6: E(0x2A0003E0u | (rd << 16) | rd); break; // mov wd, wd (zero-ext 32->64)
+                default: break;
+            }
+        };
+
+        // Prologue: save x29,x30, x19-x26; x19=ctx, x20=regs, x21=mem_p, x22=mem_n, x23=steps,
+        // x24=(1ULL<<31), x25=ptr_tag, x26=max_steps
+        E(0xA9BB7BFDu); // stp x29, x30, [sp, #-80]!
+        E(0x910003FDu); // mov x29, sp
+        E(0xA90153F3u); // stp x19, x20, [sp, #16]
+        E(0xA9025BF5u); // stp x21, x22, [sp, #32]
+        E(0xA90363F7u); // stp x23, x24, [sp, #48]
+        E(0xA9046BF9u); // stp x25, x26, [sp, #64]
+        E(0xAA0003F3u); // mov x19, x0
+        E(0xF9400274u); // ldr x20, [x19, #0]  (regs)
+        E(0xF9400E75u); // ldr x21, [x19, #24] (mem_p)
+        E(0xF9401276u); // ldr x22, [x19, #32] (mem_n)
+        E(0xF9401677u); // ldr x23, [x19, #40] (steps)
+        mov_imm(24, u64{1} << 31);
+        mov_imm(25, ptr_tag);
+        mov_imm(26, u64(max_steps));
+        E(0xB4000041u); // cbz x1, +8 (skip br x1)
+        E(0xD61F0020u); // br x1
+
+        Vec<u32> pc_off(bc.code.size() + 1, 0);
+        struct BrPatch { u32 at; u32 target_pc; u8 kind; u8 reg_or_cond; }; // kind: 0=b, 1=cbz, 2=cbnz, 3=b.cond
+        Vec<BrPatch> patches;
+        Vec<u32> fail_patches, ret_patches, end_patches, yield_patches;
+
+        // Yield to C++ trampoline and resume at the instruction right after `b L_YIELD`
+        auto emit_yield = [&]() {
+            // adr x0, +12 (3 instructions ahead: adr, str, b -> resume!)
+            // adr x0, #12: immlo=0 (bits 30:29), immhi=3 (bits 23:5) -> 0x10000060
+            E(0x10000060u); // adr x0, +12
+            E(0xF9002660u); // str x0, [x19, #72] (ctx->resume)
+            yield_patches.push_back(u32(c.size()));
+            E(0x14000000u); // b L_YIELD
+        };
+        auto emit_helper_call = [&](const BcInst* inst_ptr) {
+            mov_imm(0, reinterpret_cast<u64>(inst_ptr));
+            E(0xF9002A60u); // str x0, [x19, #80] (ctx->req)
+            E(0xF9002E7Fu); // str xzr, [x19, #88] (ctx->req_kind = 0)
+            emit_yield();
+        };
+
+        const usize ncode = bc.code.size();
+        for (usize i = 0; i < ncode; ++i) {
+            pc_off[i] = u32(c.size());
+            const BcInst& in = bc.code[i];
+            switch (in.op) {
+                case BcInst::CONST:
+                    mov_imm(0, u64(in.imm));
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::MOV:
+                    ldr_reg(0, in.a);
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::WRAP:
+                    ldr_reg(0, in.a);
+                    emit_wrap(0, in.sub);
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::DECL_BLK: {
+                    u32 n = u32(std::max<i64>(in.imm, 1));
+                    if (n <= 64 && u32(in.a) * 4 < 16384) {
+                        E(0xF9400A64u); // ldr x4, [x19, #16] (ctx->blks)
+                        E(0xB9400081u | (u32(in.a) << 10)); // ldr w1, [x4, #in.a*4]
+                        E(0x3100043Fu); // cmn w1, #1 (w1 == ~0u)
+                        u32 br_s1 = u32(c.size()); E(0x54000000u); // b.eq slow
+                        E(0x8B0116A4u); // add x4, x21, x1, lsl #5 (&mem_p[b])
+                        E(0xB9400882u); // ldr w2, [x4, #8] (B.size)
+                        E(0x7100005Fu | (n << 10)); // cmp w2, #n
+                        u32 br_s2 = u32(c.size()); E(0x54000001u); // b.ne slow
+                        E(0x39407882u); // ldrb w2, [x4, #30] (bitfields: borrowed is bit 2)
+                        u32 br_s3 = u32(c.size()); E(0x37100002u); // tbnz w2, #2, slow
+                        // Reset Blk fields: filled=0, bytes 20..29=0, byte 30 &= 0x20 (keep bits), byte 31=0
+                        E(0xB9000C9Fu); // str wzr, [x4, #12] (filled = 0)
+                        E(0xF801409Fu); // stur xzr, [x4, #20] (bytes 20..27 = 0)
+                        E(0x7900389Fu); // strh wzr, [x4, #28] (bytes 28..29 = 0)
+                        if (in.sub) {
+                            E(0x52800023u); // mov w3, #1
+                            E(0x39005083u); // strb w3, [x4, #20] (check_init = 1)
+                        }
+                        E(0x121B0042u); // and w2, w2, #0x20 (immr=27, imms=0 -> bit 5)
+                        E(0x39007882u); // strb w2, [x4, #30]
+                        E(0x39007C9Fu); // strb wzr, [x4, #31]
+                        // Zero n bytes at B.p
+                        E(0xF9400085u); // ldr x5, [x4, #0] (B.p)
+                        u32 off = 0;
+                        while (off + 16 <= n) {
+                            E(0xA9007CA0u | ((off >> 3) << 15) | 31u | (31u << 10)); // stp xzr, xzr, [x5, #off]
+                            off += 16;
+                        }
+                        if (off + 8 <= n) { E(0xF90000BFu | ((off >> 3) << 10)); off += 8; }
+                        if (off + 4 <= n) { E(0xB90000BFu | ((off >> 2) << 10)); off += 4; }
+                        if (off + 2 <= n) { E(0x790000BFu | ((off >> 1) << 10)); off += 2; }
+                        if (off < n)      { E(0x390000BFu | (off << 10)); }
+                        // regs[in.dst] = ptr_of(b, 0) = (b + ptr_tag) << 32
+                        E(0x8B190020u); // add x0, x1, x25
+                        E(0xD3607C00u); // lsl x0, x0, #32
+                        str_reg(0, in.dst);
+                        u32 br_done = u32(c.size()); E(0x14000000u); // b done
+                        u32 slow_pos = u32(c.size());
+                        c[br_s1] |= ((slow_pos - br_s1) & 0x7FFFFu) << 5;
+                        c[br_s2] |= ((slow_pos - br_s2) & 0x7FFFFu) << 5;
+                        c[br_s3] |= ((slow_pos - br_s3) & 0x3FFFu) << 5;
+                        emit_helper_call(&bc.code[i]);
+                        c[br_done] |= (u32(c.size()) - br_done) & 0x03FFFFFFu;
+                    } else {
+                        emit_helper_call(&bc.code[i]);
+                    }
+                    break;
+                }
+                case BcInst::ADD_IMM:
+                case BcInst::ADD_U64_IMM:
+                    ldr_reg(0, in.a);
+                    if (in.imm >= 0 && in.imm < 4096) E(0x91000000u | (u32(in.imm) << 10) | (0u << 5) | 0u);
+                    else if (in.imm < 0 && -in.imm < 4096) E(0xD1000000u | (u32(-in.imm) << 10) | (0u << 5) | 0u);
+                    else { mov_imm(1, u64(in.imm)); E(0x8B010000u); }
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::ADD_U32_IMM:
+                    ldr_reg(0, in.a);
+                    if (in.imm >= 0 && in.imm < 4096) E(0x11000000u | (u32(in.imm) << 10));
+                    else { mov_imm(1, u64(u32(in.imm))); E(0x0B010000u); }
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::ADD_U64: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0x8B010000u); str_reg(0, in.dst); break;
+                case BcInst::SUB_U64: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xCB010000u); str_reg(0, in.dst); break;
+                case BcInst::MUL_U64: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0x9B017C00u); str_reg(0, in.dst); break;
+                case BcInst::ADD_U32: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0x0B010000u); str_reg(0, in.dst); break;
+                case BcInst::SUB_U32: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0x4B010000u); str_reg(0, in.dst); break;
+                case BcInst::MUL_U32: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0x1B017C00u); str_reg(0, in.dst); break;
+                case BcInst::ADD_I64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xAB010000u); // adds x0, x0, x1
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SUB_I64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xEB010000u); // subs x0, x0, x1
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::ADD_I32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0x2B010000u); // adds w0, w0, w1
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    E(0x93407C00u); // sxtw x0, w0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SUB_I32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0x6B010000u); // subs w0, w0, w1
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    E(0x93407C00u); // sxtw x0, w0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::MUL_I64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0x9B017C02u); // mul x2, x0, x1
+                    E(0x9B417C03u); // smulh x3, x0, x1
+                    E(0xEB82FC7Fu); // cmp x3, x2, asr #63
+                    fail_patches.push_back(u32(c.size())); E(0x54000001u); // b.ne L_FAIL
+                    str_reg(2, in.dst);
+                    break;
+                case BcInst::MUL_I32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0x9B217C00u); // smull x0, w0, w1
+                    E(0x93407C01u); // sxtw x1, w0
+                    E(0xEB01001Fu); // cmp x0, x1
+                    fail_patches.push_back(u32(c.size())); E(0x54000001u); // b.ne L_FAIL
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::DIV_U64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    fail_patches.push_back(u32(c.size())); E(0xB4000001u); // cbz x1, L_FAIL
+                    E(0x9AC10800u); // udiv x0, x0, x1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::REM_U64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    fail_patches.push_back(u32(c.size())); E(0xB4000001u); // cbz x1, L_FAIL
+                    E(0x9AC10802u); // udiv x2, x0, x1
+                    E(0x9B018040u); // msub x0, x2, x1, x0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::DIV_U32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    fail_patches.push_back(u32(c.size())); E(0x34000001u); // cbz w1, L_FAIL
+                    E(0x1AC10800u); // udiv w0, w0, w1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::REM_U32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    fail_patches.push_back(u32(c.size())); E(0x34000001u); // cbz w1, L_FAIL
+                    E(0x1AC10802u); // udiv w2, w0, w1
+                    E(0x1B018040u); // msub w0, w2, w1, w0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::NEG_I64:
+                    ldr_reg(0, in.a);
+                    E(0xEB0003E0u); // negs x0, x0
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::NEG_I32:
+                    ldr_reg(0, in.a);
+                    E(0x6B0003E0u); // negs w0, w0
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    E(0x93407C00u); // sxtw x0, w0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::ADD_I64_IMM:
+                    ldr_reg(0, in.a);
+                    if (in.imm >= 0 && in.imm < 4096) E(0xB1000000u | (u32(in.imm) << 10));
+                    else if (in.imm < 0 && -in.imm < 4096) E(0xF1000000u | (u32(-in.imm) << 10));
+                    else { mov_imm(1, u64(in.imm)); E(0xAB010000u); }
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::ADD_I32_IMM:
+                    ldr_reg(0, in.a);
+                    if (in.imm >= 0 && in.imm < 4096) E(0x31000000u | (u32(in.imm) << 10));
+                    else if (in.imm < 0 && -in.imm < 4096) E(0x71000000u | (u32(-in.imm) << 10));
+                    else { mov_imm(1, u64(u32(in.imm))); E(0x2B010000u); }
+                    fail_patches.push_back(u32(c.size())); E(0x54000006u); // b.vs L_FAIL
+                    E(0x93407C00u); // sxtw x0, w0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SHL_U64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xF101003Fu); // cmp x1, #64
+                    fail_patches.push_back(u32(c.size())); E(0x54000002u); // b.hs L_FAIL
+                    E(0x9AC12000u); // lslv x0, x0, x1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SHL_U32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xF100803Fu); // cmp x1, #32
+                    fail_patches.push_back(u32(c.size())); E(0x54000002u); // b.hs L_FAIL
+                    E(0x1AC12000u); // lslv w0, w0, w1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SHR_U64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xF101003Fu); // cmp x1, #64
+                    fail_patches.push_back(u32(c.size())); E(0x54000002u); // b.hs L_FAIL
+                    E(0x9AC12400u); // lsrv x0, x0, x1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SHR_U32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xF100803Fu); // cmp x1, #32
+                    fail_patches.push_back(u32(c.size())); E(0x54000002u); // b.hs L_FAIL
+                    E(0x1AC12400u); // lsrv w0, w0, w1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SHR_I64:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xF101003Fu); // cmp x1, #64
+                    fail_patches.push_back(u32(c.size())); E(0x54000002u); // b.hs L_FAIL
+                    E(0x9AC12800u); // asrv x0, x0, x1
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::SHR_I32:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(0xF100803Fu); // cmp x1, #32
+                    fail_patches.push_back(u32(c.size())); E(0x54000002u); // b.hs L_FAIL
+                    E(0x1AC12800u); // asrv w0, w0, w1
+                    E(0x93407C00u); // sxtw x0, w0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::LEA_IDX:
+                case BcInst::PTR_ADD:
+                case BcInst::PTR_ADD_IMM:
+                case BcInst::PTR_SUB: {
+                    // x0 = base, x3 = res
+                    ldr_reg(0, in.a);
+                    if (in.op == BcInst::PTR_ADD_IMM) {
+                        if (in.imm >= 0 && in.imm < 4096) E(0x91000003u | (u32(in.imm) << 10));
+                        else if (in.imm < 0 && -in.imm < 4096) E(0xD1000003u | (u32(-in.imm) << 10));
+                        else { mov_imm(2, u64(in.imm)); E(0x8B020003u); }
+                    } else if (in.op == BcInst::PTR_ADD) {
+                        ldr_reg(2, in.b);
+                        E(0x8B020003u); // add x3, x0, x2
+                    } else if (in.op == BcInst::PTR_SUB) {
+                        ldr_reg(2, in.b);
+                        E(0xCB020003u); // sub x3, x0, x2
+                    } else { // LEA_IDX
+                        ldr_reg(1, in.b);
+                        if (in.imm == 1) E(0x8B010003u); // add x3, x0, x1
+                        else if (in.imm > 0 && std::has_single_bit(u64(in.imm))) {
+                            u32 sh = u32(std::countr_zero(u64(in.imm)));
+                            E(0xD3400022u | (((64 - sh) & 63) << 16) | ((63 - sh) << 10)); // lsl x2, x1, #sh
+                            E(0xEB82003Fu | (sh << 10)); // cmp x1, x2, asr #sh
+                            fail_patches.push_back(u32(c.size())); E(0x54000001u); // b.ne L_FAIL
+                            E(0x8B020003u); // add x3, x0, x2
+                        } else {
+                            mov_imm(4, u64(in.imm));
+                            E(0x9B047C22u); // mul x2, x1, x4
+                            E(0x9B447C25u); // smulh x5, x1, x4
+                            E(0xEB82FCBFu); // cmp x5, x2, asr #63
+                            fail_patches.push_back(u32(c.size())); E(0x54000001u); // b.ne L_FAIL
+                            E(0x8B020003u); // add x3, x0, x2
+                        }
+                    }
+                    // Fast in_object check: blk = blk_of(x0); if (blk < mem_n && B.size != 0) check blk_of(x3)==blk && off<=B.size
+                    E(0x8B180001u); // add x1, x0, x24
+                    E(0xD360FC21u); // lsr x1, x1, #32
+                    E(0xCB190021u); // sub x1, x1, x25 (blk of base)
+                    E(0xEB16003Fu); // cmp x1, x22
+                    u32 br_ok1 = u32(c.size()); E(0x54000002u); // b.hs ok
+                    E(0x8B0116A6u); // add x6, x21, x1, lsl #5
+                    E(0xB94008C7u); // ldr w7, [x6, #8] (B.size)
+                    u32 br_ok2 = u32(c.size()); E(0x34000007u); // cbz w7, ok
+                    // x2 = blk_of(x3)
+                    E(0x8B180062u); // add x2, x3, x24
+                    E(0xD360FC42u); // lsr x2, x2, #32
+                    E(0xCB190042u); // sub x2, x2, x25
+                    E(0xEB02003Fu); // cmp x1, x2
+                    fail_patches.push_back(u32(c.size())); E(0x54000001u); // b.ne L_FAIL
+                    // Compute exact off: x2 = (x1 + ptr_tag) << 32; x2 = x3 - x2; cmp x2, x7; b.hi L_FAIL
+                    E(0x8B190022u); // add x2, x1, x25
+                    E(0xD3607C42u); // lsl x2, x2, #32
+                    E(0xCB020062u); // sub x2, x3, x2
+                    E(0xEB07005Fu); // cmp x2, x7 (unsigned: catches negative off too!)
+                    fail_patches.push_back(u32(c.size())); E(0x54000008u); // b.hi L_FAIL
+                    u32 ok_pos = u32(c.size());
+                    c[br_ok1] |= ((ok_pos - br_ok1) & 0x7FFFFu) << 5;
+                    c[br_ok2] |= ((ok_pos - br_ok2) & 0x7FFFFu) << 5;
+                    str_reg(3, in.dst);
+                    break;
+                }
+                case BcInst::BIT_AND: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0x8A010000u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::BIT_OR:  ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xAA010000u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::BIT_XOR: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xCA010000u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::BIT_NOT: ldr_reg(0, in.a); E(0xAA2003E0u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::AND_IMM: ldr_reg(0, in.a); mov_imm(1, u64(in.imm)); E(0x8A010000u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::OR_IMM:  ldr_reg(0, in.a); mov_imm(1, u64(in.imm)); E(0xAA010000u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::XOR_IMM: ldr_reg(0, in.a); mov_imm(1, u64(in.imm)); E(0xCA010000u); emit_wrap(0, in.sub); str_reg(0, in.dst); break;
+                case BcInst::SHL_U64_IMM: {
+                    ldr_reg(0, in.a);
+                    u32 sh = u32(in.imm) & 63;
+                    if (sh) E(0xD3400000u | (((64 - sh) & 63) << 16) | ((63 - sh) << 10));
+                    str_reg(0, in.dst);
+                    break;
+                }
+                case BcInst::SHL_U32_IMM: {
+                    ldr_reg(0, in.a);
+                    u32 sh = u32(in.imm) & 31;
+                    if (sh) E(0x53000000u | (((32 - sh) & 31) << 16) | ((31 - sh) << 10));
+                    else E(0x2A0003E0u);
+                    str_reg(0, in.dst);
+                    break;
+                }
+                case BcInst::SHR_U64_IMM: {
+                    ldr_reg(0, in.a);
+                    u32 sh = u32(in.imm) & 63;
+                    if (sh) E(0xD340FC00u | (sh << 16));
+                    str_reg(0, in.dst);
+                    break;
+                }
+                case BcInst::SHR_U32_IMM: {
+                    ldr_reg(0, in.a);
+                    u32 sh = u32(in.imm) & 31;
+                    if (sh) E(0x53007C00u | (sh << 16));
+                    else E(0x2A0003E0u);
+                    str_reg(0, in.dst);
+                    break;
+                }
+                case BcInst::SHR_I64_IMM: {
+                    ldr_reg(0, in.a);
+                    u32 sh = u32(in.imm) & 63;
+                    if (sh) E(0x9340FC00u | (sh << 16));
+                    str_reg(0, in.dst);
+                    break;
+                }
+                case BcInst::SHR_I32_IMM: {
+                    ldr_reg(0, in.a);
+                    u32 sh = u32(in.imm) & 31;
+                    if (sh) E(0x13007C00u | (sh << 16));
+                    E(0x93407C00u); // sxtw x0, w0
+                    str_reg(0, in.dst);
+                    break;
+                }
+                case BcInst::NEG_U64: ldr_reg(0, in.a); E(0xCB0003E0u); str_reg(0, in.dst); break; // neg x0, x0
+                case BcInst::NEG_U32: ldr_reg(0, in.a); E(0x4B0003E0u); str_reg(0, in.dst); break; // neg w0, w0
+                case BcInst::LOG_NOT:
+                    ldr_reg(0, in.a);
+                    E(0xF100001Fu); // cmp x0, #0
+                    E(0x9A9F17E0u); // cset x0, eq
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::CTZ_U64:
+                    ldr_reg(0, in.a);
+                    fail_patches.push_back(u32(c.size())); E(0xB4000000u); // cbz x0, L_FAIL
+                    E(0xDAC00000u); // rbit x0, x0
+                    E(0xDAC01000u); // clz x0, x0
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::EQ: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xEB01001Fu); E(0x9A9F17E0u); str_reg(0, in.dst); break;
+                case BcInst::NE: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xEB01001Fu); E(0x9A9F07E0u); str_reg(0, in.dst); break;
+                case BcInst::LT_S: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xEB01001Fu); E(0x9A9FA7E0u); str_reg(0, in.dst); break; // lt=11, ^1=10=A
+                case BcInst::LE_S: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xEB01001Fu); E(0x9A9FC7E0u); str_reg(0, in.dst); break; // le=13, ^1=12=C
+                case BcInst::GT_S: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xEB01001Fu); E(0x9A9FD7E0u); str_reg(0, in.dst); break; // gt=12, ^1=13=D
+                case BcInst::GE_S: ldr_reg(0, in.a); ldr_reg(1, in.b); E(0xEB01001Fu); E(0x9A9FB7E0u); str_reg(0, in.dst); break; // ge=10, ^1=11=B
+                case BcInst::LT_U:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(in.sub == 4 ? 0x6B01001Fu : 0xEB01001Fu);
+                    E(0x9A9F27E0u); // lo=3, ^1=2
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::LE_U:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(in.sub == 4 ? 0x6B01001Fu : 0xEB01001Fu);
+                    E(0x9A9F87E0u); // ls=9, ^1=8
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::GT_U:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(in.sub == 4 ? 0x6B01001Fu : 0xEB01001Fu);
+                    E(0x9A9F97E0u); // hi=8, ^1=9
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::GE_U:
+                    ldr_reg(0, in.a); ldr_reg(1, in.b);
+                    E(in.sub == 4 ? 0x6B01001Fu : 0xEB01001Fu);
+                    E(0x9A9F37E0u); // hs=2, ^1=3
+                    str_reg(0, in.dst);
+                    break;
+                case BcInst::LOAD: {
+                    // x0 = ptr = regs[a] + imm
+                    ldr_reg(0, in.a);
+                    if (in.imm > 0 && in.imm < 4096) E(0x91000000u | (u32(in.imm) << 10));
+                    else if (in.imm != 0) { mov_imm(1, u64(in.imm)); E(0x8B010000u); }
+                    // x1 = blk = ((u64(x0) + (1ULL<<31)) >> 32) - 0x10000
+                    E(0x8B180001u); // add x1, x0, x24
+                    E(0xD360FC21u); // lsr x1, x1, #32
+                    E(0xCB190021u); // sub x1, x1, x25
+                    // cmp x1, x22 (mem_n); b.hs slow
+                    E(0xEB16003Fu);
+                    u32 br_slow1 = u32(c.size()); E(0x54000002u); // b.hs
+                    // x4 = &mem_p[x1] = x21 + (x1 << 5)
+                    E(0x8B0116A4u); // add x4, x21, x1, lsl #5
+                    // w2 = u32(x0) (off), w3 = B.size
+                    E(0x2A0003E2u); // mov w2, w0 (zero-ext to x2)
+                    E(0xB9400883u); // ldr w3, [x4, #8] (B.size)
+                    // check off + n <= B.size (via n <= B.size && off <= B.size - n; since n <= 8, x2 + n <= x3)
+                    u32 n = u32(load_width(in.sub));
+                    E(0x91000045u | (n << 10)); // add x5, x2, #n
+                    E(0xEB0300BFu); // cmp x5, x3
+                    u32 br_slow2 = u32(c.size()); E(0x54000008u); // b.hi
+                    // check !B.opaque && (!B.check_init || B.written):
+                    // offsets: check_init=20, written=21, opaque=22
+                    E(0x39405885u); // ldrb w5, [x4, #22] (opaque)
+                    u32 br_slow3 = u32(c.size()); E(0x35000005u); // cbnz w5, slow
+                    E(0x39405085u); // ldrb w5, [x4, #20] (check_init)
+                    u32 br_ok_ci = u32(c.size()); E(0x34000005u); // cbz w5, ok
+                    E(0x39405485u); // ldrb w5, [x4, #21] (written)
+                    u32 br_slow4 = u32(c.size()); E(0x34000005u); // cbz w5, slow
+                    // ok: x5 = B.p; load from [x5, x2]
+                    c[br_ok_ci] |= ((u32(c.size()) - br_ok_ci) & 0x7FFFFu) << 5;
+                    E(0xF9400085u); // ldr x5, [x4, #0] (B.p)
+                    if (n == 1) E(0x386268A0u); // ldrb w0, [x5, x2]
+                    else if (n == 2) E(0x786268A0u); // ldrh w0, [x5, x2]
+                    else if (n == 4) E(0xB86268A0u); // ldr w0, [x5, x2]
+                    else E(0xF86268A0u); // ldr x0, [x5, x2]
+                    emit_wrap(0, in.sub);
+                    str_reg(0, in.dst);
+                    u32 br_done = u32(c.size()); E(0x14000000u); // b done
+                    // slow: yield kind=1 (load_slow: req_a=ptr, req_b=dst, req_c=sub)
+                    u32 slow_pos = u32(c.size());
+                    c[br_slow1] |= ((slow_pos - br_slow1) & 0x7FFFFu) << 5;
+                    c[br_slow2] |= ((slow_pos - br_slow2) & 0x7FFFFu) << 5;
+                    c[br_slow3] |= ((slow_pos - br_slow3) & 0x7FFFFu) << 5;
+                    c[br_slow4] |= ((slow_pos - br_slow4) & 0x7FFFFu) << 5;
+                    E(0xF9003260u); // str x0, [x19, #96] (req_a = ptr)
+                    mov_imm(1, in.dst);
+                    E(0xF9003661u); // str x1, [x19, #104] (req_b = dst)
+                    mov_imm(2, in.sub);
+                    E(0xF9003A62u); // str x2, [x19, #112] (req_c = sub)
+                    mov_imm(0, 1);
+                    E(0xF9002E60u); // str x0, [x19, #88] (req_kind = 1)
+                    emit_yield();
+                    c[br_done] |= (u32(c.size()) - br_done) & 0x03FFFFFFu;
+                    break;
+                }
+                case BcInst::STORE: {
+                    // x0 = ptr = regs[a] + imm, x6 = val = regs[b]
+                    ldr_reg(0, in.a);
+                    if (in.imm > 0 && in.imm < 4096) E(0x91000000u | (u32(in.imm) << 10));
+                    else if (in.imm != 0) { mov_imm(1, u64(in.imm)); E(0x8B010000u); }
+                    ldr_reg(6, in.b);
+                    u32 n = in.sub;
+                    if (n == 8) {
+                        // Fast inline check for note_holder: only call if blk_of(v) < mem_n
+                        E(0x8B1800C1u); // add x1, x6, x24
+                        E(0xD360FC21u); // lsr x1, x1, #32
+                        E(0xCB190021u); // sub x1, x1, x25
+                        E(0xEB16003Fu); // cmp x1, x22
+                        u32 br_no_nh = u32(c.size()); E(0x54000002u); // b.hs skip
+                        E(0xF9003260u); // str x0, [x19, #96] (req_a = ptr)
+                        E(0xF9003666u); // str x6, [x19, #104] (req_b = val)
+                        mov_imm(0, 3);
+                        E(0xF9002E60u); // str x0, [x19, #88] (req_kind = 3: note_holder)
+                        emit_yield();
+                        ldr_reg(0, in.a);
+                        if (in.imm > 0 && in.imm < 4096) E(0x91000000u | (u32(in.imm) << 10));
+                        else if (in.imm != 0) { mov_imm(1, u64(in.imm)); E(0x8B010000u); }
+                        ldr_reg(6, in.b);
+                        c[br_no_nh] |= ((u32(c.size()) - br_no_nh) & 0x7FFFFu) << 5;
+                    }
+                    E(0x8B180001u); // add x1, x0, x24
+                    E(0xD360FC21u); // lsr x1, x1, #32
+                    E(0xCB190021u); // sub x1, x1, x25
+                    E(0xEB16003Fu); // cmp x1, x22
+                    u32 br_slow1 = u32(c.size()); E(0x54000002u); // b.hs
+                    E(0x8B0116A4u); // add x4, x21, x1, lsl #5
+                    E(0x2A0003E2u); // mov w2, w0
+                    E(0xB9400883u); // ldr w3, [x4, #8] (B.size)
+                    E(0x91000045u | (n << 10)); // add x5, x2, #n
+                    E(0xEB0300BFu); // cmp x5, x3
+                    u32 br_slow2 = u32(c.size()); E(0x54000008u); // b.hi
+                    // check !opaque (22), !frozen (25), !partial (29)
+                    E(0x39405885u); // ldrb w5, [x4, #22] (opaque)
+                    u32 br_slow3 = u32(c.size()); E(0x35000005u);
+                    E(0x39406485u); // ldrb w5, [x4, #25] (frozen)
+                    u32 br_slow4 = u32(c.size()); E(0x35000005u);
+                    E(0x39407485u); // ldrb w5, [x4, #29] (partial)
+                    u32 br_slow5 = u32(c.size()); E(0x35000005u);
+                    // B.written = 1 (offset 21)
+                    E(0x52800025u); // mov w5, #1
+                    E(0x39005485u); // strb w5, [x4, #21]
+                    E(0xF9400085u); // ldr x5, [x4, #0] (B.p)
+                    if (n == 1) E(0x382268A6u); // strb w6, [x5, x2]
+                    else if (n == 2) E(0x782268A6u); // strh w6, [x5, x2]
+                    else if (n == 4) E(0xB82268A6u); // str w6, [x5, x2]
+                    else E(0xF82268A6u); // str x6, [x5, x2]
+                    u32 br_done = u32(c.size()); E(0x14000000u); // b done
+                    u32 slow_pos = u32(c.size());
+                    c[br_slow1] |= ((slow_pos - br_slow1) & 0x7FFFFu) << 5;
+                    c[br_slow2] |= ((slow_pos - br_slow2) & 0x7FFFFu) << 5;
+                    c[br_slow3] |= ((slow_pos - br_slow3) & 0x7FFFFu) << 5;
+                    c[br_slow4] |= ((slow_pos - br_slow4) & 0x7FFFFu) << 5;
+                    c[br_slow5] |= ((slow_pos - br_slow5) & 0x7FFFFu) << 5;
+                    E(0xF9003260u); // str x0, [x19, #96] (req_a = ptr)
+                    E(0xF9003666u); // str x6, [x19, #104] (req_b = val)
+                    mov_imm(2, n);
+                    E(0xF9003A62u); // str x2, [x19, #112] (req_c = n)
+                    mov_imm(0, 2);
+                    E(0xF9002E60u); // str x0, [x19, #88] (req_kind = 2: store_slow)
+                    emit_yield();
+                    c[br_done] |= (u32(c.size()) - br_done) & 0x03FFFFFFu;
+                    break;
+                }
+                case BcInst::JMP: {
+                    if (usize(in.imm) <= i) {
+                        E(0x910022F7u); // add x23, x23, #8
+                        E(0xEB1A02FFu); // cmp x23, x26
+                        fail_patches.push_back(u32(c.size()));
+                        E(0x5400000Cu); // b.gt L_FAIL
+                    }
+                    patches.push_back({u32(c.size()), u32(in.imm), 0, 0});
+                    E(0x14000000u);
+                    break;
+                }
+                case BcInst::JZ:
+                case BcInst::JNZ: {
+                    ldr_reg(0, in.a);
+                    if (usize(in.imm) <= i) {
+                        // Back-edge conditional branch: if not taken skip step check
+                        u32 skip_be = u32(c.size());
+                        E((in.op == BcInst::JZ ? 0xB5000000u : 0xB4000000u)); // cbnz/cbz x0, skip
+                        E(0x910022F7u); // add x23, x23, #8
+                        E(0xEB1A02FFu); // cmp x23, x26
+                        fail_patches.push_back(u32(c.size()));
+                        E(0x5400000Cu); // b.gt L_FAIL
+                        patches.push_back({u32(c.size()), u32(in.imm), 0, 0});
+                        E(0x14000000u);
+                        c[skip_be] |= ((u32(c.size()) - skip_be) & 0x7FFFFu) << 5;
+                    } else {
+                        patches.push_back({u32(c.size()), u32(in.imm), u8(in.op == BcInst::JZ ? 1 : 2), 0});
+                        E(in.op == BcInst::JZ ? 0xB4000000u : 0xB5000000u);
+                    }
+                    break;
+                }
+                case BcInst::SWITCH: {
+                    const BcSwitch& sw = bc.switches[usize(in.imm)];
+                    ldr_reg(0, in.a);
+                    if (!sw.is_64) E(0x93407C00u); // sxtw x0, w0
+                    if (!sw.dense.empty()) {
+                        for (usize k = 0; k < sw.dense.size(); ++k) {
+                            if (sw.dense[k] == ~0u) continue;
+                            mov_imm(1, u64(sw.low + i64(k)));
+                            E(0xEB01001Fu); // cmp x0, x1
+                            patches.push_back({u32(c.size()), sw.dense[k], 3, 0}); // b.eq
+                            E(0x54000000u);
+                        }
+                    } else {
+                        for (auto& [cv, cpc] : sw.sparse) {
+                            mov_imm(1, u64(cv));
+                            E(0xEB01001Fu); // cmp x0, x1
+                            patches.push_back({u32(c.size()), cpc, 3, 0}); // b.eq
+                            E(0x54000000u);
+                        }
+                    }
+                    u32 def_pc = sw.dflt_pc != ~0u ? sw.dflt_pc : sw.exit_pc;
+                    patches.push_back({u32(c.size()), def_pc, 0, 0});
+                    E(0x14000000u);
+                    break;
+                }
+                case BcInst::PUSH_ARG: {
+                    ldr_reg(0, in.a);
+                    E(0xF9403E61u); // ldr x1, [x19, #120] (ctx->nargs)
+                    E(0xF100403Fu); // cmp x1, #16
+                    u32 br_slow = u32(c.size()); E(0x54000002u); // b.hs slow
+                    E(0x91020262u); // add x2, x19, #128 (ctx->args)
+                    E(0xF8217840u); // str x0, [x2, x1, lsl #3]
+                    E(0x91000421u); // add x1, x1, #1
+                    E(0xF9003E61u); // str x1, [x19, #120]
+                    u32 br_done = u32(c.size()); E(0x14000000u); // b done
+                    c[br_slow] |= ((u32(c.size()) - br_slow) & 0x7FFFFu) << 5;
+                    emit_helper_call(&bc.code[i]);
+                    c[br_done] |= (u32(c.size()) - br_done) & 0x03FFFFFFu;
+                    break;
+                }
+                case BcInst::RET:
+                    ldr_reg(0, in.a);
+                    E(0xF9001A60u); // str x0, [x19, #48] (ctx->ret)
+                    ret_patches.push_back(u32(c.size()));
+                    E(0x14000000u);
+                    break;
+                case BcInst::RET_VOID:
+                    E(0xF9001A7Fu); // str xzr, [x19, #48]
+                    ret_patches.push_back(u32(c.size()));
+                    E(0x14000000u);
+                    break;
+                case BcInst::END:
+                    end_patches.push_back(u32(c.size()));
+                    E(0x14000000u);
+                    break;
+                default:
+                    emit_helper_call(&bc.code[i]);
+                    break;
+            }
+        }
+        pc_off[ncode] = u32(c.size());
+
+        // Patch all intra-function branches
+        for (const BrPatch& bp : patches) {
+            i32 rel = i32(pc_off[bp.target_pc]) - i32(bp.at);
+            if (bp.kind == 0) {
+                if (rel < -(1 << 25) || rel >= (1 << 25)) return;
+                c[bp.at] = 0x14000000u | (u32(rel) & 0x03FFFFFFu);
+            } else {
+                if (rel < -(1 << 18) || rel >= (1 << 18)) return;
+                c[bp.at] |= (u32(rel) & 0x7FFFFu) << 5;
+            }
+        }
+
+        // Epilogues: L_END (w0=0), L_RET (w0=1), L_FAIL (w0=2), L_YIELD (w0=3)
+        u32 end_pos = u32(c.size());
+        for (u32 at : end_patches) c[at] = 0x14000000u | (u32(i32(end_pos) - i32(at)) & 0x03FFFFFFu);
+        E(0x52800000u); // mov w0, #0
+        u32 ep_from_end = u32(c.size()); E(0x14000000u);
+
+        u32 ret_pos = u32(c.size());
+        for (u32 at : ret_patches) c[at] = 0x14000000u | (u32(i32(ret_pos) - i32(at)) & 0x03FFFFFFu);
+        E(0x52800020u); // mov w0, #1
+        u32 ep_from_ret = u32(c.size()); E(0x14000000u);
+
+        u32 yield_pos = u32(c.size());
+        for (u32 at : yield_patches) c[at] = 0x14000000u | (u32(i32(yield_pos) - i32(at)) & 0x03FFFFFFu);
+        E(0x52800060u); // mov w0, #3
+        u32 ep_from_yield = u32(c.size()); E(0x14000000u);
+
+        u32 fail_pos = u32(c.size());
+        for (u32 at : fail_patches) {
+            i32 rel = i32(fail_pos) - i32(at);
+            if (rel < -(1 << 18) || rel >= (1 << 18)) return;
+            c[at] |= (u32(rel) & 0x7FFFFu) << 5;
+        }
+        E(0x52800040u); // mov w0, #2
+
+        u32 ep_pos = u32(c.size());
+        c[ep_from_end] = 0x14000000u | (u32(i32(ep_pos) - i32(ep_from_end)) & 0x03FFFFFFu);
+        c[ep_from_ret] = 0x14000000u | (u32(i32(ep_pos) - i32(ep_from_ret)) & 0x03FFFFFFu);
+        c[ep_from_yield] = 0x14000000u | (u32(i32(ep_pos) - i32(ep_from_yield)) & 0x03FFFFFFu);
+        E(0xF9001677u); // str x23, [x19, #40] (save steps)
+        E(0xA9446BF9u); // ldp x25, x26, [sp, #64]
+        E(0xA94363F7u); // ldp x23, x24, [sp, #48]
+        E(0xA9425BF5u); // ldp x21, x22, [sp, #32]
+        E(0xA94153F3u); // ldp x19, x20, [sp, #16]
+        E(0xA8C57BFDu); // ldp x29, x30, [sp], #80
+        E(0xD65F03C0u); // ret
+
+        bc.jit_fn = spare->jit_slab.emit(c);
+    }
+#endif
+    Flow run_bc(BcProg& bc, usize base, Func* f) {
+        i64 stack_regs[256];
+        Vec<i64> heap_regs;
+        i64* regs = bc.num_regs <= 256 ? stack_regs : (heap_regs.resize(bc.num_regs), heap_regs.data());
+        u32 stack_blks[64];
+        Vec<u32> heap_blks;
+        u32* blks = nullptr;
+        if (bc.has_blks) {
+            blks = bc.num_blks <= 64 ? stack_blks : (heap_blks.resize(bc.num_blks), heap_blks.data());
+            for (u16 i = 0; i < bc.num_blks; ++i) blks[i] = ~0u;
+            for (auto& [r, sz] : bc.entry_blks) {
+                u32 b = new_block(sz);
+                if (!ok) return Next;
+                regs[r] = ptr_of(b, 0);
+            }
+        }
+        const usize nargs = bc.param_regs.size();
+        for (usize i = 0; i < nargs; ++i) {
+            i64 arg = argstack[base + i];
+            u16 r = bc.param_regs[i];
+            if (!bc.param_is_blk[i]) {
+                regs[r] = wrap_fast(arg, bc.param_wrap[i]);
+            } else {
+                usize n = bc.param_blk_size[i];
+                u32 b = new_block(n);
+                if (!ok) return Next;
+                if (f->params[i]->ty->is_aggregate() || !scalar_width(n)) {
+                    store(ptr_of(b, 0), f->params[i]->ty->is_aggregate() ? Types::long_type : f->params[i]->ty, arg);
+                } else {
+                    mem[b].written = true;
+                    put(data(b), n, f->params[i]->ty, arg);
+                }
+                regs[r] = ptr_of(b, 0);
+            }
+        }
+#if defined(__aarch64__) && defined(__APPLE__)
+        if (user_ub()) {
+            if (!bc.jit_fn && !bc.jit_tried && ++bc.calls >= 3) jit_bc(bc);
+            if (bc.jit_fn) {
+                JitCtx ctx{regs, this, blks, mem.data(), mem.size(), steps, 0, f, 1, nullptr, nullptr, 0, 0, 0, 0, 0, {}};
+                void* resume = nullptr;
+                while (true) {
+                    int rc = reinterpret_cast<JitFn>(bc.jit_fn)(&ctx, resume);
+                    steps = ctx.steps;
+                    if (rc == 3) {
+                        if (jit_dispatch(&ctx) != 0) {
+                            if (ok) fail();
+                            return Next;
+                        }
+                        resume = ctx.resume;
+                        continue;
+                    }
+                    if (rc == 1) { ret = ctx.ret; return Ret; }
+                    if (rc == 2) {
+                        if (ok && steps > max_steps) step_limit();
+                        else if (ok) fail();
+                        return Next;
+                    }
+                    return Next;
+                }
+            }
+        }
+#endif
+        const BcInst* const code = bc.code.data();
+        const BcInst* in = code;
+        usize pc = 0;
+        const bool ub = user_ub();
+        static void* const disp[] = {
+            &&L_CONST, &&L_MOV, &&L_WRAP,
+            &&L_DECL_BLK, &&L_MARK_WRITTEN, &&L_GLOBAL_ADDR, &&L_STR_ADDR,
+            &&L_ADD_IMM, &&L_PTR_ADD_IMM, &&L_PTR_ADD, &&L_PTR_SUB, &&L_PTR_DIFF, &&L_LEA_IDX,
+            &&L_LOAD, &&L_STORE, &&L_MEMCOPY, &&L_MEMZERO,
+            &&L_ADD_U64, &&L_SUB_U64, &&L_MUL_U64,
+            &&L_ADD_U32, &&L_SUB_U32, &&L_MUL_U32,
+            &&L_ADD_I64, &&L_SUB_I64, &&L_MUL_I64,
+            &&L_ADD_I32, &&L_SUB_I32, &&L_MUL_I32,
+            &&L_DIV_U64, &&L_REM_U64, &&L_DIV_I64, &&L_REM_I64,
+            &&L_DIV_U32, &&L_REM_U32, &&L_DIV_I32, &&L_REM_I32,
+            &&L_BIT_AND, &&L_BIT_OR, &&L_BIT_XOR, &&L_BIT_NOT,
+            &&L_AND_IMM, &&L_OR_IMM, &&L_XOR_IMM,
+            &&L_SHL_U64, &&L_SHL_U32, &&L_SHR_U64, &&L_SHR_U32, &&L_SHR_I64, &&L_SHR_I32,
+            &&L_SHL_U64_IMM, &&L_SHL_U32_IMM, &&L_SHR_U64_IMM, &&L_SHR_U32_IMM, &&L_SHR_I64_IMM, &&L_SHR_I32_IMM,
+            &&L_ADD_U64_IMM, &&L_ADD_U32_IMM, &&L_ADD_I64_IMM, &&L_ADD_I32_IMM,
+            &&L_NEG_U64, &&L_NEG_U32, &&L_NEG_I64, &&L_NEG_I32,
+            &&L_LOG_NOT, &&L_CTZ_U64,
+            &&L_EQ, &&L_NE, &&L_LT_S, &&L_LE_S, &&L_GT_S, &&L_GE_S, &&L_LT_U, &&L_LE_U, &&L_GT_U, &&L_GE_U,
+            &&L_JMP, &&L_JZ, &&L_JNZ, &&L_SWITCH,
+            &&L_PUSH_ARG, &&L_CALL,
+            &&L_RET, &&L_RET_VOID, &&L_TRAP, &&L_END,
+        };
+        #define BC_NEXT() do { in = &code[pc++]; goto *disp[in->op]; } while (0)
+        #define BC_NEXT_CHK() do { if (!ok) return Next; in = &code[pc++]; goto *disp[in->op]; } while (0)
+        BC_NEXT();
+
+        L_CONST: regs[in->dst] = in->imm; BC_NEXT();
+        L_MOV: regs[in->dst] = regs[in->a]; BC_NEXT();
+        L_WRAP: regs[in->dst] = wrap_fast(regs[in->a], in->sub); BC_NEXT();
+        L_DECL_BLK: {
+            u32 b = blks[in->a];
+            usize n = std::max<usize>(usize(in->imm), 1);
+            if (b != ~0u && mem[b].size == n) {
+                Blk& B = mem[b];
+                u8* q = B.borrowed ? alloc(stack, B.size) : B.p;
+                if (!q) { limit("4 GiB of objects"); return Next; }
+                Blk fresh;
+                fresh.p = q, fresh.size = B.size, fresh.holder = B.holder, fresh.bits = B.bits && !B.borrowed;
+                B = fresh;
+                std::memset(q, 0, B.size);
+            } else {
+                b = new_block(usize(in->imm));
+                if (!ok) return Next;
+                blks[in->a] = b;
+            }
+            if (in->sub) mem[b].check_init = true;
+            regs[in->dst] = ptr_of(b, 0);
+            BC_NEXT();
+        }
+        L_MARK_WRITTEN: {
+            u64 blk = blk_of(regs[in->a]);
+            if (blk < mem.size()) mem[blk].written = true;
+            BC_NEXT();
+        }
+        L_GLOBAL_ADDR: regs[in->dst] = var_addr(reinterpret_cast<Var*>(in->imm)); BC_NEXT_CHK();
+        L_STR_ADDR: regs[in->dst] = str_addr(in->imm); BC_NEXT_CHK();
+        L_ADD_IMM: regs[in->dst] = i64(u64(regs[in->a]) + u64(in->imm)); BC_NEXT();
+        L_PTR_ADD_IMM: regs[in->dst] = in_object_bc(regs[in->a], i64(u64(regs[in->a]) + u64(in->imm))); BC_NEXT_CHK();
+        L_PTR_ADD: regs[in->dst] = in_object_bc(regs[in->a], i64(u64(regs[in->a]) + u64(regs[in->b]))); BC_NEXT_CHK();
+        L_PTR_SUB: regs[in->dst] = in_object_bc(regs[in->a], i64(u64(regs[in->a]) - u64(regs[in->b]))); BC_NEXT_CHK();
+        L_PTR_DIFF:
+            if ((regs[in->a] ^ regs[in->b]) >> 32) { fail(); return Next; }
+            regs[in->dst] = i64(u64(regs[in->a]) - u64(regs[in->b]));
+            BC_NEXT();
+        L_LEA_IDX: {
+            i64 delta;
+            if (in->imm == 1) delta = regs[in->b];
+            else if (__builtin_mul_overflow(regs[in->b], in->imm, &delta)) { fail(); return Next; }
+            regs[in->dst] = in_object_bc(regs[in->a], i64(u64(regs[in->a]) + u64(delta)));
+            BC_NEXT_CHK();
+        }
+        L_LOAD: {
+            i64 ptr = i64(u64(regs[in->a]) + u64(in->imm));
+            usize n = load_width(in->sub);
+            u8* q = at(ptr, n, false);
+            if (!q) return Next;
+            u64 raw = 0;
+            switch (n) {
+                case 1: raw = q[0]; break;
+                case 2: { u16 x; std::memcpy(&x, q, 2); raw = x; break; }
+                case 4: { u32 x; std::memcpy(&x, q, 4); raw = x; break; }
+                default: std::memcpy(&raw, q, 8); break;
+            }
+            regs[in->dst] = wrap_fast(i64(raw), in->sub);
+            BC_NEXT();
+        }
+        L_STORE: {
+            i64 ptr = i64(u64(regs[in->a]) + u64(in->imm));
+            i64 v = regs[in->b];
+            usize n = in->sub;
+            if (n == target_ptr_size) note_holder(ptr, v);
+            u8* q = at(ptr, n, true);
+            if (!q) return Next;
+            switch (n) {
+                case 1: *q = u8(v); break;
+                case 2: { u16 x = u16(v); std::memcpy(q, &x, 2); break; }
+                case 4: { u32 x = u32(v); std::memcpy(q, &x, 4); break; }
+                default: std::memcpy(q, &v, 8); break;
+            }
+            BC_NEXT();
+        }
+        L_MEMCOPY: copy(regs[in->dst], regs[in->a], usize(in->imm)); BC_NEXT_CHK();
+        L_MEMZERO: zero(regs[in->dst], usize(in->imm)); BC_NEXT_CHK();
+        L_ADD_U64: regs[in->dst] = i64(u64(regs[in->a]) + u64(regs[in->b])); BC_NEXT();
+        L_SUB_U64: regs[in->dst] = i64(u64(regs[in->a]) - u64(regs[in->b])); BC_NEXT();
+        L_MUL_U64: regs[in->dst] = i64(u64(regs[in->a]) * u64(regs[in->b])); BC_NEXT();
+        L_ADD_U32: regs[in->dst] = i64(u32(u32(regs[in->a]) + u32(regs[in->b]))); BC_NEXT();
+        L_SUB_U32: regs[in->dst] = i64(u32(u32(regs[in->a]) - u32(regs[in->b]))); BC_NEXT();
+        L_MUL_U32: regs[in->dst] = i64(u32(u32(regs[in->a]) * u32(regs[in->b]))); BC_NEXT();
+        L_ADD_I64: {
+            i64 r;
+            if (__builtin_add_overflow(regs[in->a], regs[in->b], &r) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = r;
+            BC_NEXT();
+        }
+        L_SUB_I64: {
+            i64 r;
+            if (__builtin_sub_overflow(regs[in->a], regs[in->b], &r) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = r;
+            BC_NEXT();
+        }
+        L_MUL_I64: {
+            i64 r;
+            if (__builtin_mul_overflow(regs[in->a], regs[in->b], &r) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = r;
+            BC_NEXT();
+        }
+        L_ADD_I32: {
+            i64 r;
+            if ((__builtin_add_overflow(regs[in->a], regs[in->b], &r) || r != i32(r)) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(r));
+            BC_NEXT();
+        }
+        L_SUB_I32: {
+            i64 r;
+            if ((__builtin_sub_overflow(regs[in->a], regs[in->b], &r) || r != i32(r)) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(r));
+            BC_NEXT();
+        }
+        L_MUL_I32: {
+            i64 r;
+            if ((__builtin_mul_overflow(regs[in->a], regs[in->b], &r) || r != i32(r)) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(r));
+            BC_NEXT();
+        }
+        L_DIV_U64:
+            if (!regs[in->b]) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u64(regs[in->a]) / u64(regs[in->b]));
+            BC_NEXT();
+        L_REM_U64:
+            if (!regs[in->b]) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u64(regs[in->a]) % u64(regs[in->b]));
+            BC_NEXT();
+        L_DIV_U32:
+            if (!u32(regs[in->b])) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u32(regs[in->a]) / u32(regs[in->b]));
+            BC_NEXT();
+        L_REM_U32:
+            if (!u32(regs[in->b])) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u32(regs[in->a]) % u32(regs[in->b]));
+            BC_NEXT();
+        L_DIV_I64:
+            if (!regs[in->b] || (regs[in->a] == INT64_MIN && regs[in->b] == -1)) { hard_fail(); return Next; }
+            regs[in->dst] = regs[in->a] / regs[in->b];
+            BC_NEXT();
+        L_REM_I64:
+            if (!regs[in->b] || (regs[in->a] == INT64_MIN && regs[in->b] == -1)) { hard_fail(); return Next; }
+            regs[in->dst] = regs[in->a] % regs[in->b];
+            BC_NEXT();
+        L_DIV_I32:
+            if (!i32(regs[in->b]) || (i32(regs[in->a]) == INT32_MIN && i32(regs[in->b]) == -1)) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(regs[in->a]) / i32(regs[in->b]));
+            BC_NEXT();
+        L_REM_I32:
+            if (!i32(regs[in->b]) || (i32(regs[in->a]) == INT32_MIN && i32(regs[in->b]) == -1)) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(regs[in->a]) % i32(regs[in->b]));
+            BC_NEXT();
+        L_BIT_AND: regs[in->dst] = wrap_fast(regs[in->a] & regs[in->b], in->sub); BC_NEXT();
+        L_BIT_OR:  regs[in->dst] = wrap_fast(regs[in->a] | regs[in->b], in->sub); BC_NEXT();
+        L_BIT_XOR: regs[in->dst] = wrap_fast(regs[in->a] ^ regs[in->b], in->sub); BC_NEXT();
+        L_BIT_NOT: regs[in->dst] = wrap_fast(~regs[in->a], in->sub); BC_NEXT();
+        L_AND_IMM: regs[in->dst] = wrap_fast(regs[in->a] & in->imm, in->sub); BC_NEXT();
+        L_OR_IMM:  regs[in->dst] = wrap_fast(regs[in->a] | in->imm, in->sub); BC_NEXT();
+        L_XOR_IMM: regs[in->dst] = wrap_fast(regs[in->a] ^ in->imm, in->sub); BC_NEXT();
+        L_SHL_U64:
+            if (u64(regs[in->b]) >= 64) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u64(regs[in->a]) << u32(regs[in->b]));
+            BC_NEXT();
+        L_SHL_U32:
+            if (u64(regs[in->b]) >= 32) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u32(regs[in->a]) << u32(regs[in->b]));
+            BC_NEXT();
+        L_SHR_U64:
+            if (u64(regs[in->b]) >= 64) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u64(regs[in->a]) >> u32(regs[in->b]));
+            BC_NEXT();
+        L_SHR_U32:
+            if (u64(regs[in->b]) >= 32) { hard_fail(); return Next; }
+            regs[in->dst] = i64(u32(regs[in->a]) >> u32(regs[in->b]));
+            BC_NEXT();
+        L_SHR_I64:
+            if (u64(regs[in->b]) >= 64) { hard_fail(); return Next; }
+            regs[in->dst] = regs[in->a] >> u32(regs[in->b]);
+            BC_NEXT();
+        L_SHR_I32:
+            if (u64(regs[in->b]) >= 32) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(regs[in->a]) >> u32(regs[in->b]));
+            BC_NEXT();
+        L_SHL_U64_IMM: regs[in->dst] = i64(u64(regs[in->a]) << u32(in->imm)); BC_NEXT();
+        L_SHL_U32_IMM: regs[in->dst] = i64(u32(regs[in->a]) << u32(in->imm)); BC_NEXT();
+        L_SHR_U64_IMM: regs[in->dst] = i64(u64(regs[in->a]) >> u32(in->imm)); BC_NEXT();
+        L_SHR_U32_IMM: regs[in->dst] = i64(u32(regs[in->a]) >> u32(in->imm)); BC_NEXT();
+        L_SHR_I64_IMM: regs[in->dst] = regs[in->a] >> u32(in->imm); BC_NEXT();
+        L_SHR_I32_IMM: regs[in->dst] = i64(i32(regs[in->a]) >> u32(in->imm)); BC_NEXT();
+        L_ADD_U64_IMM: regs[in->dst] = i64(u64(regs[in->a]) + u64(in->imm)); BC_NEXT();
+        L_ADD_U32_IMM: regs[in->dst] = i64(u32(u32(regs[in->a]) + u32(in->imm))); BC_NEXT();
+        L_ADD_I64_IMM: {
+            i64 r;
+            if (__builtin_add_overflow(regs[in->a], in->imm, &r) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = r;
+            BC_NEXT();
+        }
+        L_ADD_I32_IMM: {
+            i64 r;
+            if ((__builtin_add_overflow(regs[in->a], in->imm, &r) || r != i32(r)) && ub) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(r));
+            BC_NEXT();
+        }
+        L_NEG_U64: regs[in->dst] = i64(0 - u64(regs[in->a])); BC_NEXT();
+        L_NEG_U32: regs[in->dst] = i64(u32(0 - u32(regs[in->a]))); BC_NEXT();
+        L_NEG_I64:
+            if (regs[in->a] == INT64_MIN && ub) { hard_fail(); return Next; }
+            regs[in->dst] = i64(0 - u64(regs[in->a]));
+            BC_NEXT();
+        L_NEG_I32:
+            if (i32(regs[in->a]) == INT32_MIN && ub) { hard_fail(); return Next; }
+            regs[in->dst] = i64(i32(0 - u32(regs[in->a])));
+            BC_NEXT();
+        L_LOG_NOT: regs[in->dst] = (regs[in->a] == 0); BC_NEXT();
+        L_CTZ_U64:
+            if (!u64(regs[in->a])) { fail(); return Next; }
+            regs[in->dst] = i64(__builtin_ctzll(u64(regs[in->a])));
+            BC_NEXT();
+        L_EQ: regs[in->dst] = (regs[in->a] == regs[in->b]); BC_NEXT();
+        L_NE: regs[in->dst] = (regs[in->a] != regs[in->b]); BC_NEXT();
+        L_LT_S: regs[in->dst] = (regs[in->a] < regs[in->b]); BC_NEXT();
+        L_LE_S: regs[in->dst] = (regs[in->a] <= regs[in->b]); BC_NEXT();
+        L_GT_S: regs[in->dst] = (regs[in->a] > regs[in->b]); BC_NEXT();
+        L_GE_S: regs[in->dst] = (regs[in->a] >= regs[in->b]); BC_NEXT();
+        L_LT_U:
+            regs[in->dst] = in->sub == 4 ? (u32(regs[in->a]) < u32(regs[in->b])) : (u64(regs[in->a]) < u64(regs[in->b]));
+            BC_NEXT();
+        L_LE_U:
+            regs[in->dst] = in->sub == 4 ? (u32(regs[in->a]) <= u32(regs[in->b])) : (u64(regs[in->a]) <= u64(regs[in->b]));
+            BC_NEXT();
+        L_GT_U:
+            regs[in->dst] = in->sub == 4 ? (u32(regs[in->a]) > u32(regs[in->b])) : (u64(regs[in->a]) > u64(regs[in->b]));
+            BC_NEXT();
+        L_GE_U:
+            regs[in->dst] = in->sub == 4 ? (u32(regs[in->a]) >= u32(regs[in->b])) : (u64(regs[in->a]) >= u64(regs[in->b]));
+            BC_NEXT();
+        L_JMP:
+            if (usize(in->imm) < pc && (steps += 8) > max_steps) { step_limit(); return Next; }
+            pc = usize(in->imm);
+            BC_NEXT();
+        L_JZ:
+            if (!regs[in->a]) {
+                if (usize(in->imm) < pc && (steps += 8) > max_steps) { step_limit(); return Next; }
+                pc = usize(in->imm);
+            }
+            BC_NEXT();
+        L_JNZ:
+            if (regs[in->a]) {
+                if (usize(in->imm) < pc && (steps += 8) > max_steps) { step_limit(); return Next; }
+                pc = usize(in->imm);
+            }
+            BC_NEXT();
+        L_SWITCH: {
+            const BcSwitch& sw = bc.switches[usize(in->imm)];
+            i64 v = sw.is_64 ? regs[in->a] : i64{i32(regs[in->a])};
+            u32 tgt = sw.dflt_pc != ~0u ? sw.dflt_pc : sw.exit_pc;
+            if (!sw.dense.empty()) {
+                if (u64 k = u64(v) - u64(sw.low); k < sw.dense.size() && sw.dense[k] != ~0u)
+                    tgt = sw.dense[k];
+            } else {
+                for (auto& [cv, cpc] : sw.sparse)
+                    if (cv == v) { tgt = cpc; break; }
+            }
+            pc = tgt;
+            BC_NEXT();
+        }
+        L_PUSH_ARG:
+            argstack.push_back(regs[in->a]);
+            BC_NEXT();
+        L_CALL: {
+            if (depth >= eval_max_call_depth) {
+                limit("calls nested 512 deep (the limit is fixed: -fconstexpr-depth= has no effect)");
+                return Next;
+            }
+            if ((steps += 4) > max_steps) { step_limit(); return Next; }
+            usize cbase = argstack.size() - in->a;
+            Func* cf = reinterpret_cast<Func*>(in->imm);
+            BcFast& bf = spare->bc_fast[(reinterpret_cast<uptr>(cf) >> 4) & (leaf_slots - 1)];
+            if (bf.f == cf && bf.bc && !bf.bc->failed && bf.bc->ret_wrap != 9 && !bf.bc->has_blks && !cf->ce_memo_yes
+                && cf->params.size() == in->a) {
+                BcProg* cbc = bf.bc;
+                usize cstart = mem.size(), saved_start = frame_start;
+                frame_start = cstart;
+                ++depth;
+                deepest = std::max(deepest, depth);
+                cur_fn = cf;
+                Flow fl = run_bc(*cbc, cbase, cf);
+                cur_fn = f;
+                frame_start = saved_start;
+                --depth;
+                argstack.resize(cbase);
+                if (!ok) return Next;
+                if (mem.size() > cstart) reclaim(cstart, cf->ty->base, ret);
+                if (cbc->ret_wrap == 8) {
+                    regs[in->dst] = 0;
+                } else {
+                    if (fl != Ret) { off_end = true; fail(); return Next; }
+                    regs[in->dst] = cbc->ret_wrap == 7 ? ret : wrap_fast(ret, cbc->ret_wrap);
+                }
+                BC_NEXT();
+            }
+            regs[in->dst] = call_with(nullptr, cf, cbase);
+            argstack.resize(cbase);
+            BC_NEXT_CHK();
+        }
+        L_RET:
+            ret = regs[in->a];
+            return Ret;
+        L_RET_VOID:
+            ret = 0;
+            return Ret;
+        L_TRAP:
+            hard_fail();
+            return Next;
+        L_END:
+            return Next;
+        #undef BC_NEXT
+        #undef BC_NEXT_CHK
+    }
     i64 call_with(Expr* e, Func* f, usize base) {
         if (f->dispatcher) [[unlikely]] {
             if (!(f = fnptr_target(f, base))) return fail(), 0;
@@ -2518,6 +5354,50 @@ struct ConstEval {
         if (memo && memo_find(f, argstack.data() + base, nargs, &nv)) return nv;
         const u64 taint0 = memo_mark();
         int deepest0 = exchange(deepest, depth);
+        if (!trace && !addr_ints && !no_reads && !f->va && !f->ty->variadic && cxx) {
+            if (!adopted) adopt();
+            if (!spare) spare = new Spare;
+            BcFast& bf = spare->bc_fast[(reinterpret_cast<uptr>(f) >> 4) & (leaf_slots - 1)];
+            BcProg* bc = nullptr;
+            if (bf.f == f) {
+                bc = bf.bc;
+            } else if (f->tmpl_inst && !stmt_has_loop(f->body)) {
+                bc = nullptr;
+            } else {
+                auto it = spare->bc_cache.find(f);
+                if (it == spare->bc_cache.end()) {
+                    auto prog = std::make_unique<BcProg>(compile_bc(f));
+                    it = spare->bc_cache.emplace(f, std::move(prog)).first;
+                }
+                bc = it->second.get();
+                bf = {f, bc};
+            }
+            if (bc && !bc->failed) {
+                usize start = mem.size(), saved_start = frame_start;
+                frame_start = start;
+                ++depth;
+                Func* saved_fn = cur_fn;
+                cur_fn = f;
+                Flow fl = run_bc(*bc, base, f);
+                cur_fn = saved_fn;
+                frame_start = saved_start;
+                --depth;
+                i64 r = ret;
+                int used = deepest - depth;
+                deepest = std::max(deepest, deepest0);
+                if (!ok) return 0;
+                Type* rt = f->ty->base;
+                i64 slot = nargs ? argstack[base] : 0;
+                reclaim(start, rt, rt->is_aggregate() ? slot : r);
+                if (rt->is_aggregate()) return nargs ? slot : (fail(), 0);
+                if (rt->kind == TypeKind::Void) return 0;
+                if (fl != Ret) return off_end = true, fail(), 0;
+                r = rt->is_float() ? fval(dbl(r), rt) : rt->is_integer() ? wrap(r, rt) : r;
+                if (memo && memo_mark() == taint0 && !addr_ints && !identity && !aliased)
+                    memo_store(f, argstack.data() + base, nargs, r, used);
+                return r;
+            }
+        }
         usize saved_base = env_base, frame = env.size(), start = mem.size(), saved_start = frame_start;
         env_base = frame;
         frame_start = start;
@@ -3073,10 +5953,14 @@ bool Parser::parsed_body(Func* f, int& budget) {
     if (!f || f->dispatcher) return false;
     if (f->runtime && !f->tmpl_inst) return true;
     if (!f->body) return false;
-    if (!parsed_bodies_.insert(f).second) return true;
-    if (parsed_calls(f->body, budget)) return true;
-    parsed_bodies_.clear();
-    return false;
+    if (parsed_bodies_.contains(f)) return true;
+    static thread_local SmallVec<Func*, 16> visiting;
+    if (contains(visiting, f)) return true;
+    visiting.push_back(f);
+    bool res = parsed_calls(f->body, budget);
+    visiting.pop_back();
+    if (res) parsed_bodies_.insert(f);
+    return res;
 }
 
 Parser::Doomed Parser::doomed(const Expr* e, const Var* self, bool addr, int& budget) {
