@@ -180,6 +180,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (usize i = 0; i < m.globals.size(); ++i)
         if (m.globals[i].readonly && !m.globals[i].zero && !m.globals[i].tls) constant(i);
     for (i32 g : m.const_pool) constant(usize(g));
+    for (auto [g, w] : m.host_cb_slots) place[usize(g)] = Const;
     Vec<u64> str_addr(m.strings.size(), 0), glob_addr(m.globals.size(), 0);
     auto put_globals = [&](Bytes& to, u8 where) {
         for (usize i = 0; i < m.globals.size(); ++i) {
@@ -263,6 +264,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         std::memcpy(
             data.data.data() + (tcb + 64 - data.addr), data.data.data() + (tls_init_start - data.addr), tls_init
         );
+    for (auto [g, w] : m.host_cb_slots)
+        if (glob_live[usize(g)] && w->text_pos >= 0)
+            pointer(glob_addr[usize(g)], text_addr + u64(w->text_pos));
     sort(pointers);
 
     auto patch = [](u8* at, u32 bits) {

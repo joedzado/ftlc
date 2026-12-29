@@ -922,6 +922,7 @@ struct Module {
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
     Vec<Pair<Function*, Function*>> callbacks;
+    Vec<Pair<i32, Function*>> host_cb_slots;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

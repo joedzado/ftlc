@@ -32,5 +32,6 @@ struct LowerOptions {
 [[nodiscard]] int sysv_words(Type* t, char* w);
 
 [[nodiscard]] Module lower(Program& prog, const LowerOptions& opts);
+Function* host_wrapper(Function* f);
 
 }

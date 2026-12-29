@@ -8,7 +8,7 @@ namespace Ftl::IR {
 
 static bool narrow_pointer(const Type* t) { return target_ptr_size == 4 && t->kind == TypeKind::Ptr; }
 
-static Function* host_wrapper(Function* f, const Type* ft) {
+Function* host_wrapper(Function* f, const Type* ft = nullptr) {
     Function* w = arena().make<Function>();
     w->name = "__ftl_export." + f->name;
     w->params = f->params, w->ret_ty = f->ret_ty, w->ret_bool = f->ret_bool;
@@ -17,7 +17,7 @@ static Function* host_wrapper(Function* f, const Type* ft) {
     for (usize k = 0; k < f->params.size(); ++k) {
         bool narrow = arch_info.arch == Arch::A64
             && f->params[k] == Ty::I32;
-        bool pointer = k < ft->params.size() && narrow_pointer(ft->params[k]);
+        bool pointer = ft && k < ft->params.size() && narrow_pointer(ft->params[k]);
         Inst* arg = w->new_inst(Op::Arg, narrow ? w->params[k] = Ty::I64 : pointer ? w->params[k] = Ty::I32 : f->params[k]);
         arg->imm = i64(k);
         w->blocks[0]->insert_at(k, arg);
@@ -26,7 +26,7 @@ static Function* host_wrapper(Function* f, const Type* ft) {
     Inst* call = b.make(Op::Call, f->ret_ty);
     call->callee = f;
     for (Inst* arg : args) call->ops.push_back(arg);
-    if (narrow_pointer(ft->base)) w->ret_ty = Ty::I32, call = b.make(Op::Trunc, Ty::I32, {call});
+    if (ft && narrow_pointer(ft->base)) w->ret_ty = Ty::I32, call = b.make(Op::Trunc, Ty::I32, {call});
     if (f->ret_ty == Ty::None) b.make(Op::Ret, Ty::None);
     else b.make(Op::Ret, Ty::None, {call});
     return w;
