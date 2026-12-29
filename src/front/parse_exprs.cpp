@@ -199,6 +199,7 @@ Expr* Parser::assignment() {
                 continue;
             note_exc_first();
             exc_calls_.push_back({left[i], fn_, temps});
+            note_exc_temp(exc_calls_.size() - 1, temps);
         }
     };
     auto rhs_late = [&](usize own, usize t2, usize e2) {
@@ -207,8 +208,12 @@ Expr* Parser::assignment() {
         for (usize k = le; k < exc_calls_.size(); ++k) {
             ExcCall& c = exc_calls_[k];
             if (c.fn != fn_) continue;
-            if (k >= e2) c.temps -= c.temps >= t2 && c.temps < t2 + n ? own : 0;
-            else if (contains(left, c.call)) c.temps += n, c.outer += c.outer > at ? n : 0;
+            if (k >= e2) {
+                if (c.temps >= t2 && c.temps < t2 + n) c.temps -= own, note_exc_temp(k, c.temps);
+            } else if (contains(left, c.call)) {
+                c.temps += n, c.outer += c.outer > at ? n : 0;
+                note_exc_temp(k, c.temps);
+            }
         }
         arm_left(at + n, n);
         std::rotate(temps_.begin() + at, temps_.begin() + t2, temps_.end());
@@ -223,6 +228,7 @@ Expr* Parser::assignment() {
                 if (c.fn != fn_) continue;
                 if (k < e1) c.temps += n, c.outer += c.outer > lt ? n : 0;
                 else c.temps -= min(own, c.temps - min(c.temps, lt)), c.outer -= c.outer > t1 ? own : 0;
+                note_exc_temp(k, c.temps);
             }
             arm_left(lt + n, n);
             std::rotate(temps_.begin() + lt, temps_.begin() + t1, temps_.end());
@@ -234,8 +240,10 @@ Expr* Parser::assignment() {
         if (t1 == t0) return;
         usize n = temps_.size() - t1;
         for (usize k = fn_exc_from(e1); k < exc_calls_.size(); ++k)
-            if (ExcCall& c = exc_calls_[k]; c.fn == fn_ && c.temps > t0)
+            if (ExcCall& c = exc_calls_[k]; c.fn == fn_ && c.temps > t0) {
                 c.temps = k < e1 ? c.temps + n : c.temps - (t1 - t0);
+                note_exc_temp(k, c.temps);
+            }
         std::rotate(temps_.begin() + t0, temps_.begin() + t1, temps_.end());
     };
     ExprKind op;

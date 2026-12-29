@@ -7534,6 +7534,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
                         c.temps = c.temps ? c.temps + mark : 0;
                         note_exc_first();
                         exc_calls_.push_back(c);
+                        note_exc_temp(exc_calls_.size() - 1, c.temps);
                     }
                     it.temps.clear();
                     return;

@@ -3788,8 +3788,14 @@ class Parser : TokenCursor, ParseState, SoftState {
         Expr* slot = nullptr;
     };
     Vec<ExcCall> exc_calls_;
+    Vec<Vec<u32>> exc_by_temp_;
     usize fn_exc_from(usize none) const { return fn_ && fn_->exc_first ? fn_->exc_first - 1 : none; }
     void note_exc_first() { u32 at = u32(exc_calls_.size()) + 1, &f = fn_->exc_first; if (!f || f > at) f = at; }
+    void note_exc_temp(usize idx, usize t) {
+        if (!t) return;
+        if (t >= exc_by_temp_.size()) exc_by_temp_.resize(t + 1);
+        exc_by_temp_[t].push_back(u32(idx));
+    }
     struct IlElem {
         Var* arr;
         Var* temp;

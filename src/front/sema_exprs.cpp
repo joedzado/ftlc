@@ -303,6 +303,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
             e->b = comma(comma(exc_destroys(from), slot), exc_destroys(exc_boundary_, from));
         }
         exc_calls_.push_back({e, fn_, temps_.size(), nullptr, outer, slot});
+        note_exc_temp(exc_calls_.size() - 1, temps_.size());
     }
     e->set_args(std::move(args));
     if (f->constexpr_kind == 3 && cxx()) return immediate_call(e);

@@ -292,8 +292,10 @@ Expr* Parser::elem_init(Type* st, Expr* e, bool paren) {
     Expr* by_fn = user_conversion(e, st, false);
     if (Expr* t = comma_last(e); t->kind == ExprKind::Var && t->var->is_temp)
         if (auto it = find(temps_, t->var); it != temps_.end())
-            for (usize k = calls; k < exc_calls_.size(); ++k)
+            for (usize k = calls; k < exc_calls_.size(); ++k) {
                 exc_calls_[k].temps = min(exc_calls_[k].temps, usize(it - temps_.begin()) + 1);
+                note_exc_temp(k, exc_calls_[k].temps);
+            }
     if (paren && !by_fn && st->sd->user_class && e->ty->is_class() && e->ty->sd->user_class && !sfinae_fails())
         cannot_convert(e->loc, e->ty, st);
     return by_fn ? by_fn : check_init(st, e);

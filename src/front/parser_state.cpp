@@ -59,7 +59,7 @@ Expr* Parser::build_before_later_temps(usize later, Vec<usize>& starts, const Fu
         for (usize c = 0; c < min(calls, exc_calls_.size()); ++c) {
             ExcCall& r = exc_calls_[c];
             if (r.fn != fn_) continue;
-            if (r.temps > later) r.temps += made;
+            if (r.temps > later) r.temps += made, note_exc_temp(c, r.temps);
             if (r.outer > later) r.outer += made;
         }
         for (usize& f : starts)

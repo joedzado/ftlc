@@ -1272,6 +1272,7 @@ Expr* Parser::flush_temps_slow(usize mark) {
         }
     }
     while (!exc_calls_.empty() && !exc_calls_.back().fn) exc_calls_.pop_back();
+    if (exc_calls_.empty()) exc_by_temp_.clear();
     if (mark == 0) {
         il_elems_.clear();
         il_nested_.clear();
@@ -1286,18 +1287,31 @@ Expr* Parser::flush_inner_temps(usize mark) {
     usize n_calls = exc_calls_.size();
     for (usize i = temps_.size(); i-- > mark;) seq = comma(seq, temp_destroy(temps_[i]));
     exc_calls_.resize(n_calls);
-    for (usize k = fn_exc_from(exc_calls_.size()); k < exc_calls_.size(); ++k) {
-        ExcCall& r = exc_calls_[k];
-        if (r.fn != fn_ || r.temps <= mark) continue;
-        Expr* d = nullptr;
-        Override no_check(no_exc_check_, true);
-        for (usize i = min(r.temps, temps_.size()); i-- > mark;) {
-            Override owns(temps_[i]->no_dtor, exc_no_dtor(temps_[i], fn_));
-            d = comma(d, temp_destroy(temps_[i]));
+    for (usize t = mark + 1; t < exc_by_temp_.size(); ++t) {
+        auto& bucket = exc_by_temp_[t];
+        if (bucket.empty()) continue;
+        usize write = 0;
+        for (u32 k : bucket) {
+            if (k >= exc_calls_.size()) continue;
+            ExcCall& r = exc_calls_[k];
+            if (!r.fn || r.temps != t) continue;
+            if (r.fn != fn_) {
+                bucket[write++] = k;
+                continue;
+            }
+            Expr* d = nullptr;
+            Override no_check(no_exc_check_, true);
+            for (usize i = min(r.temps, temps_.size()); i-- > mark;) {
+                Override owns(temps_[i]->no_dtor, exc_no_dtor(temps_[i], fn_));
+                d = comma(d, temp_destroy(temps_[i]));
+            }
+            r.inner = comma(r.inner, d);
+            r.temps = mark;
+            if (mark) note_exc_temp(k, mark);
         }
-        r.inner = comma(r.inner, d);
-        r.temps = mark;
+        bucket.resize(write);
     }
+    while (!exc_by_temp_.empty() && exc_by_temp_.back().empty()) exc_by_temp_.pop_back();
     temps_.resize(mark);
     return seq;
 }
