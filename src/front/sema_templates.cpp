@@ -6765,7 +6765,8 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
                 f->constexpr_kind = fs->constexpr_kind;
                 f->lazy = arena().make<LazyBody>(fs->body_pos, params, std::move(b));
                 f->inst_depth = inst_depth;
-                td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
+                func_inst_key_[f] = key;
+    td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
                 f->tmpl_inst = true;
                 f->inst_of = td;
             } else {
@@ -6793,7 +6794,8 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
                 f->lazy = arena().make<LazyBody>(fs->body_pos, params, std::move(b));
                 prog_.funcs.push_back(f);
                 f->inst_depth = inst_depth;
-                td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
+                func_inst_key_[f] = key;
+    td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
                 f->inst_of = td;
             }
             hit.td = td, hit.args = args, hit.f = f;
@@ -7013,7 +7015,8 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         }
         if (td->deleted && interner().name(f->method).starts_with("operator ")) deleted_convs_.insert(f);
         f->inst_depth = inst_depth;
-        td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
+        func_inst_key_[f] = key;
+    td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
         f->on_placeholders = pattern_undo.v && any_dependent(args);
         f->tmpl_inst = true;
         f->inst_of = td;
@@ -7139,6 +7142,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     }
     prog_.funcs.push_back(f);
     f->inst_depth = inst_depth;
+    func_inst_key_[f] = key;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
     f->on_placeholders = pattern_undo.v && any_dependent(args);
     f->inst_of = td;

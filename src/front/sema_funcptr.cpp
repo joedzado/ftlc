@@ -1928,14 +1928,15 @@ bool Parser::build_fn_dispatchers() {
                 Type c_view = plain();
                 info.c_key = bare(&c_view);
             }
+            UnorderedSet<Func*> merged_seen;
             if (auto it = by_bare.find(info.c_key); it != by_bare.end())
                 for (const String& k : it->second)
                     if (k != sk)
                         for (Func* f : addr_taken_[k])
-                            if (!contains(merged, f)) merged.push_back(f);
+                            if (merged_seen.insert(f).second) merged.push_back(f);
             if (!merged.empty())
                 for (Func* f : addr_taken_[sk])
-                    if (!contains(merged, f)) merged.push_back(f);
+                    if (merged_seen.insert(f).second) merged.push_back(f);
         }
         auto& fns = !merged.empty() ? merged : open ? info.open_fns : !via_base.empty() ? with_bases : addr_taken_[sk];
         auto this_to = [&](Expr* v, Type* cls) {

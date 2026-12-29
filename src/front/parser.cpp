@@ -2104,18 +2104,9 @@ u32 Parser::last_function_named(u32 name) {
 bool Parser::link_earlier_unit_instance(Func* f) {
     auto key = [&](Func* x) -> const String& {
         static const String q("?");
-        TemplateDef* td = x->inst_of;
-        if (td->func_inst.size() > 8) {
-            auto& rev = func_inst_keys_[td];
-            if (rev.size() != td->func_inst.size()) {
-                rev.clear();
-                for (const auto& [k, i] : td->func_inst) rev[i] = k;
-            }
-            if (auto it = rev.find(x); it != rev.end()) return it->second;
-            return q;
-        }
-        for (const auto& [k, i] : td->func_inst)
-            if (i == x) return k;
+        if (auto it = func_inst_key_.find(x); it != func_inst_key_.end()) return it->second;
+        for (const auto& [k, i] : x->inst_of->func_inst)
+            if (i == x) return func_inst_key_[x] = k;
         return q;
     };
     Vec<Func*> named;

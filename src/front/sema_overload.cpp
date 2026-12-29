@@ -3801,6 +3801,11 @@ const Parser::AdlSet& Parser::adl_set(const Vec<Expr*>& args) {
 
 static void append_chain(Vec<Func*>& cands, Func* f, auto keep) {
     usize before = cands.size();
+    if (before == 0) {
+        for (; f; f = f->next_overload)
+            if (keep(f)) cands.push_back(f);
+        return;
+    }
     if (before <= 8) {
         for (; f; f = f->next_overload)
             if (keep(f) && !contains(cands.begin(), cands.begin() + before, f))
