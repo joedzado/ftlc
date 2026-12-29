@@ -940,3 +940,5 @@ int sysctl(int* mib, unsigned words, void* old, unsigned long* n, void* v, unsig
 int sysctlbyname(const char* name, void* old, unsigned long* n, void* v, unsigned long vn) {
   return (int)__ftl_sysret(__ftl_mac_ret(__darwin_sysctlbyname(name, old, n, v, vn)));
 }
+__attribute__((noinline, cold)) long __ftl_fnptr_raw(long id) { return __darwin_getpid() + id; }
+__attribute__((noinline, cold)) long __ftl_fnptr_raw8(long id) { return __darwin_getpid() + id; }

@@ -7652,6 +7652,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         g->data().assign(ty->size, 0);
         declare(name, EntryKind::Var, g, 0, loc);
         prog_.globals.push_back(g);
+        if (!in_runtime() && !decl_internal_ && (!cxx() || cur_ns_ == 0) && !ds.is_constexpr)
+            prog_.external_vars.insert(g);
         return g;
     };
     struct DynamicInit {
@@ -7687,6 +7689,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             g->tls = ds.is_tls;
             g->align = u16(max<u32>(g->align, ds.align));
             if (!into) declare(name, EntryKind::Var, g, 0, loc);
+            if (!in_runtime() && !decl_internal_ && (!cxx() || cur_ns_ == 0) && !ds.is_constexpr)
+                prog_.external_vars.insert(g);
         }
         return;
     }

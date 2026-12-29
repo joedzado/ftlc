@@ -497,12 +497,20 @@ void fold_unwritten_globals(Module& m) {
         for (u32 g : f->global_uses.escaped) written[g] = 1;
         for (u32 g : f->global_uses.taken_in) taken[g] = 1;
     }
+    Vec<u8> has_cb_reloc(n, 0), has_ext_ref(n, 0);
+    for (const auto& r : m.host_cb_relocs)
+        if (r.global >= 0 && usize(r.global) < n) has_cb_reloc[usize(r.global)] = 1;
+    for (const auto& [_, gi] : m.ftlc_vars_for_obj)
+        if (gi >= 0 && usize(gi) < n) has_ext_ref[usize(gi)] = 1;
+    for (const auto& [gi, _] : m.host_var_exports)
+        if (gi >= 0 && usize(gi) < n) has_ext_ref[usize(gi)] = 1;
     for (usize g = 0; g < n; ++g) {
         const auto& name = m.globals[g].name;
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info" || name.starts_with("__ftl_cb.")
-            || m.host_var_imports.contains(i32(g)))
+            || name.starts_with("__ftl_weak.") || has_cb_reloc[g] || has_ext_ref[g]
+            || m.host_var_imports.contains(i32(g)) || m.native_obj_vars.contains(i32(g)))
             written[g] = taken[g] = 1;
-        if (m.globals[g].readonly) written[g] = 0;
+        if (m.globals[g].readonly && !has_cb_reloc[g]) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
     }
     m.address_taken_globals = std::move(taken);

@@ -4,8 +4,12 @@
 #pragma once
 
 #include "support/containers.h"
+#include "support/track.h"
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace Ftl::Macos {
@@ -16,9 +20,66 @@ struct DylibId {
     u32 compat_ver = 0x10000;
 };
 
+struct MappedBlob {
+    const char* ptr = nullptr;
+    usize len = 0;
+    bool mmapped = false;
+    String fallback{};
+
+    MappedBlob() = default;
+    MappedBlob(const MappedBlob&) = delete;
+    MappedBlob& operator=(const MappedBlob&) = delete;
+    MappedBlob(MappedBlob&& o) noexcept
+        : ptr(o.ptr), len(o.len), mmapped(o.mmapped), fallback(std::move(o.fallback)) {
+        if (!mmapped) ptr = fallback.data();
+        o.ptr = nullptr;
+        o.len = 0;
+        o.mmapped = false;
+    }
+    ~MappedBlob() { reset(); }
+
+    void reset() {
+        if (mmapped && ptr && len) ::munmap(const_cast<char*>(ptr), len);
+        ptr = nullptr;
+        len = 0;
+        mmapped = false;
+        fallback.clear();
+    }
+
+    bool open_file(StringView path, String& err) {
+        reset();
+        String p(path);
+        int fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "cannot open '" + p + "'";
+            return false;
+        }
+        struct stat st;
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            ::close(fd);
+            err = "cannot read '" + p + "'";
+            return false;
+        }
+        usize sz = usize(st.st_size);
+        void* m = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) {
+            err = "cannot mmap '" + p + "'";
+            return false;
+        }
+        ptr = static_cast<const char*>(m);
+        len = sz;
+        mmapped = true;
+        return true;
+    }
+
+    [[nodiscard]] StringView view() const { return {ptr, len}; }
+    [[nodiscard]] bool empty() const { return len == 0; }
+};
+
 struct DylibFile {
     String path;
-    String data;
+    MappedBlob blob;
     DylibId id;
     usize provider = 0;
     StringView slice;
@@ -27,22 +88,27 @@ struct DylibFile {
     Vec<String> reexports;
     u32 symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
     bool symtab_loaded = false;
+    bool tracked = false;
     StringSet symbols; // raw Mach-O symbol names (with leading '_')
 
     bool load(StringView file_path, usize prov, String& err) {
         path = String(file_path);
         provider = prov;
-        data = read_file(path.c_str());
-        if (data.empty()) {
-            err = "cannot read '" + path + "'";
-            return false;
-        }
+        if (!blob.open_file(file_path, err)) return false;
         if (file_path.ends_with(".tbd")) return parse_tbd_header(err);
         return parse_macho(err);
     }
 
+    void track_if_needed() {
+        if (!tracked && Ftl::Track::on()) {
+            tracked = true;
+            Ftl::Track::read(path, blob.view());
+        }
+    }
+
     // Queries raw Mach-O symbol name (e.g. "_curl_easy_init").
     bool has(StringView raw_sym, const StringSet& needed) {
+        track_if_needed();
         if (!pending_tbd.empty()) {
             StringView rest = pending_tbd;
             pending_tbd = {};
@@ -76,7 +142,7 @@ struct DylibFile {
         return false;
     }
 
-    // On-demand O(|raw_sym|) walk down the Mach-O export trie without indexing unused exports.
+    // On-demand O(|raw_sym|) walk down the Mach-O export trie without faulting or indexing unused exports.
     bool probe_trie(StringView rem) const {
         const u8* base = reinterpret_cast<const u8*>(trie.data());
         usize size = trie.size(), pos = 0;
@@ -133,12 +199,14 @@ struct DylibFile {
         if (char* r = ::realpath(s.c_str(), nullptr)) {
             String out(r);
             std::free(r);
+            Ftl::Track::canon(s, out);
             return out;
         }
         return s;
     }
 
     bool parse_macho(String& err) {
+        StringView data = blob.view();
         const u8* buf = reinterpret_cast<const u8*>(data.data());
         usize len = data.size();
         if (len < 32) {
@@ -257,9 +325,8 @@ struct DylibFile {
         return v ? v : 0x10000;
     }
 
-    // Parses top-level install-name and versions immediately; defers symbol/reexport lists until needed.
     bool parse_tbd_header(String& err) {
-        StringView text(data);
+        StringView text = blob.view();
         while (!text.empty()) {
             StringView tail = text;
             StringView line = cut_char(text, '\n');
@@ -395,28 +462,32 @@ struct DylibSet {
     }
 
    private:
+    static bool readable_tracked(const String& p) {
+        Ftl::Track::probe(p);
+        return ::access(p.c_str(), R_OK) == 0;
+    }
+
     String resolve_reexport(StringView parent_path, StringView child) const {
         if (child.starts_with("@loader_path/") || child.starts_with("@rpath/")) {
             usize slash = parent_path.rfind('/');
             String dir = slash == StringView::npos ? "" : String(parent_path.substr(0, slash + 1));
             String cand = dir + String(child.substr(child.find('/') + 1));
-            if (::access(cand.c_str(), R_OK) == 0) return cand;
+            if (readable_tracked(cand)) return cand;
         }
         if (child.starts_with('/')) {
-            // Try matching SDK .tbd stub first when parent came from an SDK or sdk_root is set.
             String no_ext(child);
             if (no_ext.ends_with(".dylib")) no_ext.resize(no_ext.size() - 6);
             usize sys_pos = std::min(parent_path.find("/System/Library/"), parent_path.find("/usr/lib/"));
             if (sys_pos != StringView::npos) {
                 String tbd = String(parent_path.substr(0, sys_pos)) + no_ext + ".tbd";
-                if (::access(tbd.c_str(), R_OK) == 0) return tbd;
+                if (readable_tracked(tbd)) return tbd;
             }
             if (!sdk_root.empty()) {
                 String tbd = sdk_root + no_ext + ".tbd";
-                if (::access(tbd.c_str(), R_OK) == 0) return tbd;
+                if (readable_tracked(tbd)) return tbd;
             }
             String direct(child);
-            if (::access(direct.c_str(), R_OK) == 0) return direct;
+            if (readable_tracked(direct)) return direct;
         }
         return {};
     }
