@@ -1208,9 +1208,11 @@ Expr* Parser::temp_destroy(Var* t) {
     return d;
 }
 
-static u8 exc_no_dtor(const Var* t, const Func* fn) {
+static u8 exc_no_dtor(const Var* t, const Func* fn, const UnorderedSet<const Var*>* local_set = nullptr) {
     if (t->no_dtor != Var::stolen) return t->no_dtor;
-    return fn && std::find(fn->locals.rbegin(), fn->locals.rend(), t) != fn->locals.rend() ? 0 : 1;
+    if (!fn) return 1;
+    if (local_set) return local_set->contains(t) ? 0 : 1;
+    return std::find(fn->locals.rbegin(), fn->locals.rend(), t) != fn->locals.rend() ? 0 : 1;
 }
 
 Expr* Parser::flush_temps_slow(usize mark) {
@@ -1230,17 +1232,75 @@ Expr* Parser::flush_temps_slow(usize mark) {
     }
     exc_calls_.resize(n_calls);
     if (fn_) fn_->exc_first = 0;
-    Vec<Pair<bool, Expr*>> made;
+    const usize n_temps = temps_.size() > mark ? temps_.size() - mark : 0;
+    UnorderedSet<const Var*> local_set;
+    bool have_local_set = false;
+    Vec<Pair<bool, Expr*>> made(n_temps);
     auto exc_temp = [&](usize i) {
-        if (i - mark >= made.size()) made.resize(i - mark + 1);
         auto& [built, d] = made[i - mark];
         if (!built) {
             Var* t = temps_[i];
-            Override owns(t->no_dtor, exc_no_dtor(t, fn_));
+            if (t->no_dtor == Var::stolen && fn_ && fn_->locals.size() > 16 && !have_local_set) {
+                local_set.reserve(fn_->locals.size());
+                for (const Var* lv : fn_->locals) local_set.insert(lv);
+                have_local_set = true;
+            }
+            Override owns(t->no_dtor, exc_no_dtor(t, fn_, have_local_set ? &local_set : nullptr));
             built = true, d = temp_destroy(t);
         }
         return d;
     };
+    Vec<Pair<bool, Expr*>> suffix_zero;
+    if (mark == 0 && first < exc_calls_.size() && n_temps > 0) {
+        suffix_zero.resize(n_temps + 1);
+        suffix_zero[0] = {true, nullptr};
+    }
+    auto chain_to_zero = [&](usize end) -> Expr* {
+        if (end == 0) return nullptr;
+        usize cur = end;
+        while (!suffix_zero[cur].first) --cur;
+        Expr* acc = suffix_zero[cur].second;
+        for (usize j = cur; j < end; ++j) {
+            acc = comma(exc_temp(j), acc);
+            suffix_zero[j + 1] = {true, acc};
+        }
+        return acc;
+    };
+    struct PreIl {
+        usize ti;
+        usize ai;
+        usize calls_from;
+        usize calls_to;
+        Var* arr;
+        i64 idx_k;
+        Expr* destroy;
+    };
+    SmallVec<PreIl, 8> active_il;
+    if (!il_elems_.empty() && first < exc_calls_.size()) {
+        UnorderedMap<const Var*, usize> temp_pos;
+        if (n_temps > 8) {
+            temp_pos.reserve(n_temps);
+            for (usize i = mark; i < temps_.size(); ++i) temp_pos.try_emplace(temps_[i], i);
+        }
+        auto at = [&](const Var* v) -> usize {
+            if (n_temps > 8) {
+                auto it = temp_pos.find(v);
+                return it != temp_pos.end() ? it->second : SIZE_MAX;
+            }
+            for (usize i = mark; i < temps_.size(); ++i)
+                if (temps_[i] == v) return i;
+            return SIZE_MAX;
+        };
+        for (usize e = il_elems_.size(); e-- > 0;) {
+            const IlElem& x = il_elems_[e];
+            if (x.arr->dtor_flag()) continue;
+            usize ti = at(x.temp);
+            if (ti == SIZE_MAX) continue;
+            usize ai = at(x.arr);
+            if (ai == SIZE_MAX && !contains(il_extended_, x.arr)) continue;
+            active_il.push_back({ti, ai, x.calls_from, x.calls_to, x.arr, x.k, nullptr});
+        }
+    }
     for (usize k = first; k < exc_calls_.size(); ++k) {
         ExcCall r = exc_calls_[k];
         if (r.fn == fn_) {
@@ -1248,22 +1308,22 @@ Expr* Parser::flush_temps_slow(usize mark) {
                 Override no_check(no_exc_check_, true);
                 Expr* d = r.inner;
                 usize end = min(r.temps, temps_.size()), split = std::clamp(r.outer, mark, end);
-                for (usize i = end; i-- > split;) d = comma(d, exc_temp(i));
+                if (mark == 0 && split == 0 && !suffix_zero.empty()) {
+                    d = comma(d, chain_to_zero(end));
+                } else {
+                    for (usize i = end; i-- > split;) d = comma(d, exc_temp(i));
+                }
                 Expr* after = nullptr;
                 for (usize i = split; i-- > mark;) after = comma(after, exc_temp(i));
-                for (usize e = il_elems_.size(); e-- > 0;) {
-                    const IlElem& x = il_elems_[e];
-                    auto at = [&](Var* v) {
-                        for (usize i = mark; i < temps_.size(); ++i)
-                            if (temps_[i] == v) return i;
-                        return SIZE_MAX;
-                    };
-                    usize ti = at(x.temp), ai = at(x.arr);
-                    bool after = ai != SIZE_MAX ? ai >= end : contains(il_extended_, x.arr);
-                    if (ti < end && after && !x.arr->dtor_flag() && (k < x.calls_from || k >= x.calls_to))
-                        d = comma(
-                            d, destroy_any(index(var_ref(x.arr, x.arr->loc), int_lit(x.k, long_type), x.arr->loc))
-                        );
+                for (PreIl& p : active_il) {
+                    bool is_after = p.ai != SIZE_MAX ? p.ai >= end : true;
+                    if (p.ti < end && is_after && (k < p.calls_from || k >= p.calls_to)) {
+                        if (!p.destroy)
+                            p.destroy = destroy_any(
+                                index(var_ref(p.arr, p.arr->loc), int_lit(p.idx_k, long_type), p.arr->loc)
+                            );
+                        d = comma(d, p.destroy);
+                    }
                 }
                 if (d) r.call->b = comma(d, r.call->b);
                 if (after && r.slot) *r.slot = *after;

@@ -1447,6 +1447,8 @@ class Lowerer {
     }
 
     void lower_func(Func* src, Function* f) {
+        unwind_pads_.clear();
+        cleanup_parks_.clear();
         f_ = f;
         src_ = src;
         ub_ = prog_.ubsan && !src->runtime;
@@ -2202,17 +2204,59 @@ class Lowerer {
         }
         return fn_landing_;
     }
-    static bool cleanup_tests_pending_exception(const Expr* e) {
-        if (!e) return false;
-        if (e->kind == ExprKind::Call) {
-            if (e->fn->may_throw || e->fn->exc_checks) return true;
-        } else if (cleanup_tests_pending_exception(e->third()) || cleanup_tests_pending_exception(e->b)) {
-            return true;
+    struct UnwindKey {
+        const Expr* e;
+        Block* next;
+        bool operator==(const UnwindKey&) const = default;
+    };
+    struct UnwindKeyHash {
+        usize operator()(const UnwindKey& k) const {
+            u64 a = reinterpret_cast<uintptr_t>(k.e);
+            u64 b = reinterpret_cast<uintptr_t>(k.next);
+            return usize((a * 0x9e3779b97f4a7c15ull) ^ (b * 0xbf58476d1ce4e5b9ull));
         }
-        if (cleanup_tests_pending_exception(e->a)) return true;
-        for (const Expr* a : e->cargs())
-            if (cleanup_tests_pending_exception(a)) return true;
-        return false;
+    };
+    UnorderedMap<UnwindKey, Block*, UnwindKeyHash> unwind_pads_;
+    UnorderedMap<const Expr*, bool> cleanup_parks_;
+    bool cleanup_tests_pending_exception(const Expr* e) {
+        if (!e || e->kind == ExprKind::Int) return false;
+        if (auto it = cleanup_parks_.find(e); it != cleanup_parks_.end()) return it->second;
+        bool res = false;
+        if (e->kind == ExprKind::Call) {
+            if (e->fn->may_throw || e->fn->exc_checks) res = true;
+        } else if (cleanup_tests_pending_exception(e->third()) || cleanup_tests_pending_exception(e->b)) {
+            res = true;
+        }
+        if (!res && cleanup_tests_pending_exception(e->a)) res = true;
+        if (!res && Expr::has_args(e->kind))
+            for (const Expr* a : e->cargs())
+                if (cleanup_tests_pending_exception(a)) {
+                    res = true;
+                    break;
+                }
+        cleanup_parks_[e] = res;
+        return res;
+    }
+    Block* unwind_pad(Expr* e, Block* next) {
+        if (!e || e->kind == ExprKind::Int) return next;
+        UnwindKey key{e, next};
+        if (auto it = unwind_pads_.find(key); it != unwind_pads_.end()) return it->second;
+        Block* res;
+        if (e->kind == ExprKind::Comma) {
+            Block* after_a = unwind_pad(e->b, next);
+            res = unwind_pad(e->a, after_a);
+        } else {
+            Block* pad = new_block();
+            pad->cold = true;
+            Block* saved = cur_;
+            set_block(pad);
+            value(e);
+            if (!terminated()) br(next);
+            cur_ = saved;
+            res = pad;
+        }
+        unwind_pads_[key] = res;
+        return res;
     }
     void unwind(Expr* cleanup) {
         bool park = prog_.exc_parked && cleanup_tests_pending_exception(cleanup);
@@ -2253,6 +2297,19 @@ class Lowerer {
         store(Types::int_type, exc_flag_addr(), iconst(1, Ty::I32));
     }
     void exc_check(Expr* cleanup, bool always = false) {
+        bool terminate = landings_.empty() && src_->strict_noexcept && prog_.uncaught;
+        if (!terminate && !(prog_.exc_parked && cleanup_tests_pending_exception(cleanup))) {
+            Block* target = unwind_pad(cleanup, landing());
+            Block* cont = new_block();
+            if (always) {
+                br(target);
+            } else {
+                Inst* flag = load(Types::int_type, exc_flag_addr());
+                cond_br(emit(Op::Ne, Ty::I32, {flag, iconst(0, Ty::I32)}), target, cont);
+            }
+            set_block(cont);
+            return;
+        }
         Block* l = new_block();
         Block* cont = new_block();
         if (always) {
@@ -2262,7 +2319,6 @@ class Lowerer {
             cond_br(emit(Op::Ne, Ty::I32, {flag, iconst(0, Ty::I32)}), l, cont);
         }
         set_block(l);
-        bool terminate = landings_.empty() && src_->strict_noexcept && prog_.uncaught;
         if (cleanup->kind != ExprKind::Int && !terminate) unwind(cleanup);
         br(landing());
         set_block(cont);
