@@ -3590,7 +3590,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             bool has_rt_objs = !opt.c_child_obj_path.empty() || !opt.native_obj_inputs.empty();
             for (Func* f : prog.funcs) {
                 if (!f->body || (f->attrs & Ftl::FnAttr::Internal)) continue;
-                if (f->runtime && !f->user_def && !has_rt_objs) continue;
+                if (f->runtime && !f->user_def && (!has_rt_objs || (f->ty && f->ty->variadic))) continue;
                 if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
                 StringView n = interner().name(f->name);
                 if (f->extern_c)
@@ -3927,7 +3927,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (Func* f : prog.funcs) {
             if (!f->body || !f->lower_node || (f->attrs & Ftl::FnAttr::Internal))
                 continue;
-            if (f->runtime && !f->user_def && !has_rt_objs) continue;
+            if (f->runtime && !f->user_def && (!has_rt_objs || (f->ty && f->ty->variadic))) continue;
             if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
             StringView n = interner().name(f->name);
             if (f->extern_c)
