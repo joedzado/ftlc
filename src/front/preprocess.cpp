@@ -2069,6 +2069,13 @@ struct Preprocessor {
         if (!t) {
             if (!macros.predefined) predefine_core();
             predefine_flags();
+            if (lx.seed_macros) {
+                auto sm = std::static_pointer_cast<MacroTable>(lx.seed_macros);
+                for (const auto& [sym, m] : sm->map) {
+                    macros.map.insert_or_assign(sym, m);
+                    user_macros.insert(sym);
+                }
+            }
             if (!lx.deferred_macros.empty() && !in.empty()) {
                 macros.text_line = lx.deferred_line;
                 macros.add_text(lx.deferred_macros, lx, user_macros);

@@ -233,7 +233,7 @@ String write_header_image(const HdrImageBuild& in) {
     if (in.macro_table) {
         const auto* mt = static_cast<const MacroTable*>(in.macro_table);
         for (const auto& [sym, m] : mt->map) {
-            if (in.base_macros && in.base_macros->contains(sym)) continue;
+            if (in.user_macros && !in.user_macros->contains(sym)) continue;
             macros.push_back({sym, &m});
         }
         sort(macros, [](const auto& a, const auto& b) { return a.first < b.first; });

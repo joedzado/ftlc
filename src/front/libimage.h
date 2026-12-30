@@ -61,6 +61,7 @@ bool load_library_image(
 bool library_image_may_name(const void* data, usize size, StringView name);
 bool library_image_current(const void* data, usize size);
 void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx);
+void place_library_tokens_extra(void* load, const Token* unit, usize n, const Token* extra, usize extra_n, LexResult& lx);
 usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& recs);
 bool library_left_out(const void* load, u32 sym);
 void library_demand_keys(void* load, Vec<u32>& out);

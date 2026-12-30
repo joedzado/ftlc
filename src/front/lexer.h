@@ -314,6 +314,9 @@ struct LexResult {
     bool (*preprocessed)(void*, LexResult&, usize) = nullptr;
     void* preprocessed_arg = nullptr;
     Shared<void> final_macros;
+    Shared<UnorderedSet<u32>> final_user_macros;
+    Shared<void> seed_macros;
+    bool save_final_macros = false;
     const Vec<const Plugin::Plugin*>* scoped_plugins = nullptr;
     Vec<Pair<u32, const Plugin::Plugin*>> support_given;
     struct LitMessage {

@@ -973,7 +973,10 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
         if (pp.exc_coro_body)
             out.exc_coro_words = pp.exc_lib_body || out.exc_coro_words % 2 == 0 ? 2 : 3;
         if (lazy_bodies) out.lazy_macros = pp.table;
-        if (out.preprocessed) out.final_macros = pp.table;
+        if (out.preprocessed || out.save_final_macros) {
+            out.final_macros = pp.table;
+            if (out.save_final_macros) out.final_user_macros = std::make_shared<UnorderedSet<u32>>(pp.user_macros);
+        }
     } else {
         out.tokens.insert(out.tokens.end(), in.p, in.p + in.size());
     }

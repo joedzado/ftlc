@@ -17,7 +17,7 @@ struct HdrImageBuild {
     const Vec<LineMapEntry>* line_map = nullptr;
     const LexResult* lx = nullptr;
     const void* macro_table = nullptr; // const MacroTable*
-    const UnorderedSet<u32>* base_macros = nullptr;
+    const UnorderedSet<u32>* user_macros = nullptr;
 };
 
 struct HdrImageView {

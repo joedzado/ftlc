@@ -1481,6 +1481,7 @@ struct SharedPrefixInfo {
     Vec<String> transitive_canon;
     Vec<String> transitive_paths;
     Vec<Ftl::Hash128> transitive_hashes;
+    usize total_bytes = 0;
     bool eligible = false;
 };
 
@@ -1629,6 +1630,7 @@ struct HeaderPrefixClassifier {
             out.transitive_canon.push_back(canon);
             out.transitive_paths.push_back(path);
             out.transitive_hashes.push_back(Ftl::hash128(text));
+            out.total_bytes += text.size();
             const String hdir = dir_of(path);
             bool in_comment = false;
             for (usize pos = 0; pos < text.size();) {

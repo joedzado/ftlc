@@ -2679,7 +2679,7 @@ void mark_in_place(LibraryLoad& f, bool on) {
     }
 }
 
-void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx) {
+void place_library_tokens_extra(void* load, const Token* unit, usize n, const Token* extra, usize extra_n, LexResult& lx) {
     LibraryLoad& f = *static_cast<LibraryLoad*>(load);
     lx.lib_load = load;
     Filter flt{f, lx};
@@ -2694,6 +2694,12 @@ void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx)
     }
 #endif
     flt.mark(unit, n);
+    if (extra && extra_n) {
+        Vec<u32> saved_syms;
+        saved_syms.swap(lx.unit_syms);
+        flt.mark(extra, extra_n);
+        saved_syms.swap(lx.unit_syms);
+    }
     flt.load_to_fixpoint();
 #ifdef FTL_CHECKED
     if (debug_env().image_records)
@@ -2706,8 +2712,12 @@ void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx)
                 }
 #endif
     mark_in_place(f, true);
-    flt.decode(lx.tokens, n + n / 8);
+    flt.decode(lx.tokens, n + extra_n + (n + extra_n) / 8);
     f.user_start = lx.tokens.size() - 1;
+}
+
+void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx) {
+    place_library_tokens_extra(load, unit, n, nullptr, 0, lx);
 }
 
 usize reload_library_for_pasted_names(LibraryLoad& load, LexResult& lx) {

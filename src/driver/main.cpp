@@ -10,11 +10,13 @@
 #include <poll.h>
 #endif
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "backend/backend.h"
+#include "front/hdrimage.h"
 #include "front/libimage.h"
 #include "plugin/emit.h"
 #include "plugin/load.h"
@@ -269,6 +271,9 @@ struct Options {
     bool shared_lib = false;
     bool emit_macho_obj = false;
     int rt_pipe_fd = -1;
+    String hdr_image_path;
+    String build_hdr_image_path;
+    String build_hdr_sig;
     struct ChildShard {
         pid_t pid = -1;
         int pipe_fd = -1;
@@ -1006,6 +1011,12 @@ Options parse_args(int argc, char** argv) {
             o.shared_lib = true;
         } else if (Ftl::target_os_macos && a.starts_with("--internal-rt-pipe=")) {
             o.rt_pipe_fd = std::atoi(a.c_str() + 19);
+        } else if (a.starts_with("--internal-hdr-image=")) {
+            o.hdr_image_path = a.substr(21);
+        } else if (a.starts_with("--internal-build-hdr-image=")) {
+            o.build_hdr_image_path = a.substr(27);
+        } else if (a.starts_with("--internal-build-hdr-sig=")) {
+            o.build_hdr_sig = a.substr(25);
         } else if (Ftl::target_os_macos && (a == "-F" || a == "-iframework") && i + 1 < argc) {
             o.framework_dirs.push_back(argv[++i]);
         } else if (Ftl::target_os_macos && a.starts_with("-F") && a.size() > 2) {
@@ -3173,6 +3184,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     bool hygiene = false;
     bool every_header = false;
     Ftl::unit_base_files.clear();
+    struct HdrMmap {
+        void* ptr = MAP_FAILED;
+        usize size = 0;
+        Ftl::HdrImageView view{};
+        bool active = false;
+        Vec<u8> matched;
+        ~HdrMmap() {
+            if (ptr != MAP_FAILED && size) ::munmap(ptr, size);
+        }
+    } hdr_mmap;
     if (front_units) {
         opt.isa = 0;
         for (const Unit& u : *units) mixed |= u.cxx != (*units)[0].cxx;
@@ -3219,6 +3240,45 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (opt.no_glibc_bridge) opt.link.glibc_bridge = false;
         code_flags(opt);
         opt.input = (u0.shown.empty() ? u0.path : u0.shown).c_str();
+        if (!opt.hdr_image_path.empty() && cxx && !mixed) {
+            int hfd = ::open(opt.hdr_image_path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (hfd >= 0) {
+                struct stat hst;
+                if (::fstat(hfd, &hst) == 0 && hst.st_size > 24) {
+                    hdr_mmap.size = usize(hst.st_size);
+                    hdr_mmap.ptr = ::mmap(nullptr, hdr_mmap.size, PROT_READ, MAP_PRIVATE, hfd, 0);
+                }
+                ::close(hfd);
+            }
+            if (hdr_mmap.ptr != MAP_FAILED) {
+                StringView mapped(static_cast<const char*>(hdr_mmap.ptr), hdr_mmap.size), body;
+                if (Ftl::BuildCache::unseal_header_image(mapped, body)
+                    && Ftl::load_header_image(body.data(), body.size(), hdr_mmap.view)) {
+                    hdr_mmap.matched.assign(units->size(), 0);
+                    usize nmatch = 0;
+                    for (usize uk = 0; uk < units->size(); ++uk) {
+                        Unit& u = (*units)[uk];
+                        if (!u.cxx) continue;
+                        IncludeFiles uinc{u.include_dirs, u.quote_count};
+                        Vec<LeadingInclude> lead;
+                        usize end_line = 0;
+                        HeaderPrefixClassifier::extract_leading(u.src, uinc, HeaderPrefixClassifier::dir_of(u.path),
+                                                                true, lead, end_line);
+                        if (HeaderPrefixClassifier::prefix_signature(lead) == hdr_mmap.view.prefix_sig) {
+                            usize pos = 0, ln = 0;
+                            while (pos < u.src.size() && ln < end_line) {
+                                if (u.src[pos] == '\n') ++ln;
+                                else if (u.src[pos] != '\r') u.src[pos] = ' ';
+                                ++pos;
+                            }
+                            hdr_mmap.matched[uk] = 1;
+                            ++nmatch;
+                        }
+                    }
+                    hdr_mmap.active = nmatch > 0;
+                }
+            }
+        }
         every_header = !pull_units(*units, plan, main_lines);
         bool may = any_of(plan.units, [](const auto& u) { return u.intrinsics; });
         if (may && !every_header) spliced = scan_text(plan.text), spliced_known = true;
@@ -3316,11 +3376,41 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
+    if (hdr_mmap.active) {
+        for (StringView bh : hdr_mmap.view.builtin_headers)
+            if (!contains(sel.headers, bh)) sel.headers.push_back(bh);
+    }
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
     bool from_image = load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
                                          !Ftl::debug_env().libimage);
+    const u32 hdr_build_nbase = from_image ? interner().size() : 0;
+    const u32 hdr_build_str_base = from_image ? u32(lx.strings.size()) : 0;
+    if (!opt.build_hdr_image_path.empty()) lx.save_final_macros = true;
+    struct HdrPlaceCtx {
+        LibraryLoad* load = nullptr;
+        Vec<Token> hdr_toks;
+    } hdr_place{&load, {}};
+    u32 hdr_line_offset = 0;
+    bool hdr_applied = false;
+    if (hdr_mmap.active && from_image && interner().size() == hdr_mmap.view.nbase) {
+        u32 hdr_str_base = u32(lx.strings.size());
+        Vec<LineMapEntry> hdr_map;
+        Shared<void> hdr_macros;
+        if (Ftl::seed_header_image_syms_and_macros(hdr_mmap.view, lx, hdr_map, hdr_macros)
+            && Ftl::decode_header_image_tokens(hdr_mmap.view, lx, hdr_str_base, hdr_place.hdr_toks)) {
+            hdr_line_offset = plan.next_line;
+            for (Token& t : hdr_place.hdr_toks) t.line += hdr_line_offset;
+            for (LineMapEntry& e : hdr_map) {
+                e.first += hdr_line_offset;
+                plan.map.push_back(std::move(e));
+            }
+            plan.next_line += hdr_mmap.view.prefix_next_line + 1;
+            lx.seed_macros = std::move(hdr_macros);
+            hdr_applied = true;
+        }
+    }
     if (!from_image) {
         lib_from = "source (no usable image)";
         if (img && !Ftl::debug_env().libimage && !library_image_current(img, img_size) && !Ftl::diag_no_warnings())
@@ -3391,7 +3481,69 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         ~LineMarks() { Ftl::diag_set_line_marks(nullptr); }
     } line_marks_guard(&lx.line_marks);
     if (mixed && from_image) lex(src, lx, false, place_mixed_library, &mixed_lib);
-    else lex(src, lx, false, from_image ? place_library_tokens : nullptr, &load);
+    else if (hdr_applied) {
+        auto place_with_hdr = [](void* arg, const Token* unit, usize n, LexResult& l) {
+            auto* ctx = static_cast<HdrPlaceCtx*>(arg);
+            place_library_tokens_extra(ctx->load, unit, n, ctx->hdr_toks.data(), ctx->hdr_toks.size(), l);
+            if (!ctx->hdr_toks.empty()) {
+                Token eof{};
+                bool has_eof = !l.tokens.empty() && l.tokens.back().kind == Tok::Eof;
+                if (has_eof) { eof = l.tokens.back(); l.tokens.pop_back(); }
+                l.tokens.insert(l.tokens.end(), ctx->hdr_toks.begin(), ctx->hdr_toks.end());
+                if (has_eof) l.tokens.push_back(eof);
+            }
+        };
+        lex(src, lx, false, place_with_hdr, &hdr_place);
+        if (plan.share) {
+            u32 max_r = 0;
+            for (const auto& [ln, r] : plan.line_reads) max_r = max(max_r, r);
+            for (const auto& v : plan.unit_read_sets)
+                for (u32 r : v) max_r = max(max_r, r);
+            for (const auto& v : plan.unit_exact_reads)
+                for (u32 r : v) max_r = max(max_r, r);
+            u32 hdr_read_id = max_r + 1;
+            plan.line_reads.push_back({hdr_line_offset, hdr_read_id});
+            plan.line_reads.push_back({hdr_line_offset + hdr_mmap.view.prefix_next_line, 0});
+            sort(plan.line_reads, [](const Pair<u32, u32>& a, const Pair<u32, u32>& b) { return a.first < b.first; });
+            for (usize uk = 0; uk < hdr_mmap.matched.size(); ++uk) {
+                if (!hdr_mmap.matched[uk]) continue;
+                if (uk < plan.unit_read_sets.size()) {
+                    plan.unit_read_sets[uk].push_back(hdr_read_id);
+                    sort(plan.unit_read_sets[uk]);
+                }
+                if (uk < plan.unit_exact_reads.size()) {
+                    plan.unit_exact_reads[uk].push_back(hdr_read_id);
+                    if (uk < plan.unit_read_after.size()) plan.unit_read_after[uk].push_back(0);
+                }
+            }
+        }
+    } else lex(src, lx, false, from_image ? place_library_tokens : nullptr, &load);
+    if (!opt.build_hdr_image_path.empty()) {
+        if (!from_image || diag_errors()) return 1;
+        Vec<String> bhs;
+        bhs.reserve(sel.headers.size());
+        for (StringView bh : sel.headers) bhs.emplace_back(bh);
+        Ftl::HdrImageBuild hb;
+        hb.nbase = hdr_build_nbase;
+        hb.str_base = hdr_build_str_base;
+        hb.tok_base = u32(load.user_start);
+        hb.prefix_next_line = plan.next_line;
+        hb.prefix_sig = opt.build_hdr_sig;
+        hb.builtin_headers = &bhs;
+        hb.line_map = &plan.map;
+        hb.lx = &lx;
+        hb.macro_table = lx.final_macros.get();
+        hb.user_macros = lx.final_user_macros.get();
+        String payload = Ftl::write_header_image(hb);
+        String out;
+        out.reserve(Ftl::BuildCache::hdr_image_magic.size() + payload.size() + 16);
+        out.append(Ftl::BuildCache::hdr_image_magic);
+        out.append(payload);
+        Ftl::BuildCache::seal(out);
+        auto bcfg = Ftl::BuildCache::config(-1, true);
+        Ftl::BuildCache::mark(bcfg);
+        return Ftl::BuildCache::put_atomic(opt.build_hdr_image_path, out) ? 0 : 1;
+    }
     if (lex_options.files) {
         lex_options.files = nullptr;
         if (opt.deps || object) {
@@ -5396,6 +5548,73 @@ int compile_main(Options& opt) {
                 Vec<const Unit*> cxx_list;
                 for (const Unit& u : units)
                     if (u.cxx) cxx_list.push_back(&u);
+                String shared_hdr_img;
+                if (!std::getenv("FTLC_NO_HDR_IMAGE") && cxx_list.size() >= 2) {
+                    IncludeFiles hfiles{opt.include_dirs, opt.quote_count};
+                    Vec<Pair<String, StringView>> usrcs;
+                    usize sample_n = min<usize>(cxx_list.size(), 6);
+                    usrcs.reserve(sample_n);
+                    for (usize i = 0; i < sample_n; ++i) usrcs.push_back({cxx_list[i]->path, cxx_list[i]->src});
+                    SharedPrefixInfo pinfo = HeaderPrefixClassifier::classify_units(usrcs, hfiles, true);
+                    const bool force_hdr = std::getenv("FTLC_FORCE_HDR_IMAGE") != nullptr;
+                    if (pinfo.eligible && (force_hdr || pinfo.total_bytes >= (usize{128} << 10))) {
+                        auto bcfg = Ftl::BuildCache::config(-1, true);
+                        if (!bcfg.dir.empty()) {
+                            Ftl::Hash128 hkey = Ftl::BuildCache::header_image_key(
+                                bcfg, Ftl::layout_hash, true, opt.cxx26, opt.strict_std,
+                                opt.predefs, opt.isa, opt.contracts,
+                                pinfo.transitive_canon, pinfo.transitive_hashes);
+                            String hpath = Ftl::BuildCache::entry_path(bcfg, 'h', hkey);
+                            if (::access(hpath.c_str(), R_OK) != 0) {
+                                String tmp_cpp = Ftl::temp_root() + "/ftlc-hdr-" + std::to_string(getpid()) + ".cpp";
+                                String hsrc;
+                                for (const LeadingInclude& li : pinfo.leading) {
+                                    hsrc += "#include ";
+                                    hsrc += li.angle ? '<' : '"';
+                                    hsrc += li.builtin ? li.name : li.path;
+                                    hsrc += li.angle ? ">\n" : "\"\n";
+                                }
+                                if (Ftl::write_file_atomically(tmp_cpp, hsrc, true) == 0) {
+                                    StringSet all_in;
+                                    for (usize ii = 0; ii < opt.inputs.size(); ++ii)
+                                        all_in.insert(String(opt.inputs[ii]));
+                                    Vec<String> bargs;
+                                    bargs.push_back(main_argv[0]);
+                                    for (int ai = 1; ai < main_argc; ++ai) {
+                                        StringView a = main_argv[ai];
+                                        if (a == "-o" && ai + 1 < main_argc) { ++ai; continue; }
+                                        if (a.starts_with("-o") && a.size() > 2) continue;
+                                        if (a == "-l" && ai + 1 < main_argc) { ++ai; continue; }
+                                        if (a.starts_with("-l") && a.size() > 2) continue;
+                                        if (a == "-L" && ai + 1 < main_argc) { ++ai; continue; }
+                                        if (a.starts_with("-L") && a.size() > 2) continue;
+                                        if (a == "--time") continue;
+                                        if (a.ends_with(".o") || a.ends_with(".a")) continue;
+                                        if (all_in.contains(String(a))) continue;
+                                        bargs.push_back(String(a));
+                                    }
+                                    bargs.push_back("--internal-build-hdr-image=" + hpath);
+                                    bargs.push_back("--internal-build-hdr-sig=" + HeaderPrefixClassifier::prefix_signature(pinfo.leading));
+                                    bargs.push_back(tmp_cpp);
+                                    Vec<char*> bargv;
+                                    bargv.reserve(bargs.size() + 1);
+                                    for (String& s : bargs) bargv.push_back(s.data());
+                                    bargv.push_back(nullptr);
+                                    pid_t bpid = -1;
+                                    if (posix_spawnp(&bpid, main_argv[0], nullptr, nullptr, bargv.data(), environ) == 0 && bpid > 0) {
+                                        int bst = 0;
+                                        while (::waitpid(bpid, &bst, 0) < 0 && errno == EINTR) {}
+                                    }
+                                    ::unlink(tmp_cpp.c_str());
+                                }
+                            }
+                            if (::access(hpath.c_str(), R_OK) == 0) {
+                                shared_hdr_img = std::move(hpath);
+                                popt.hdr_image_path = shared_hdr_img;
+                            }
+                        }
+                    }
+                }
                 Vec<Vec<const Unit*>> buckets(cxx_shards);
                 Vec<u64> bucket_cost(cxx_shards, 0);
                 auto unit_weight = [](const Unit* u) -> u64 {
@@ -5498,6 +5717,7 @@ int compile_main(Options& opt) {
                             }
                             cargs.push_back("--internal-macho-obj");
                             cargs.push_back("--internal-rt-pipe=" + std::to_string(pfd_w[k]));
+                            if (!shared_hdr_img.empty()) cargs.push_back("--internal-hdr-image=" + shared_hdr_img);
                             cargs.push_back("-o");
                             cargs.push_back(cobjs[k]);
                             Vec<char*> cargv;
