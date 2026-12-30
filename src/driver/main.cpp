@@ -269,9 +269,13 @@ struct Options {
     bool shared_lib = false;
     bool emit_macho_obj = false;
     int rt_pipe_fd = -1;
-    pid_t c_child_pid = -1;
-    int c_child_pipe_fd = -1;
-    String c_child_obj_path;
+    struct ChildShard {
+        pid_t pid = -1;
+        int pipe_fd = -1;
+        String obj_path;
+        bool is_cxx = false;
+    };
+    Vec<ChildShard> child_shards;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -3227,6 +3231,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
         src = std::move(plan.text);
         plan.text_moved = src;
+        plan.precompute_guards();
         user_map = &plan.map;
         diag_set_line_alias(&plan.line_alias);
         if (plan.share) {
@@ -3468,9 +3473,19 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.shared_lib;
     parse_setup.shared_lib = !object && !opt.assembly && opt.shared_lib;
-    parse_setup.extra_rt_pipe_fd = opt.c_child_pipe_fd;
-    opt.c_child_pipe_fd = -1;
+    bool has_cxx_shards = !opt.native_obj_inputs.empty()
+        || any_of(opt.child_shards, [](const auto& cs) { return cs.is_cxx; });
+    parse_setup.cross_shard = opt.emit_macho_obj || has_cxx_shards;
+    parse_setup.extra_rt_pipes.clear();
+    for (auto& cs : opt.child_shards) {
+        if (cs.pipe_fd >= 0) {
+            parse_setup.extra_rt_pipes.push_back({cs.pipe_fd, cs.obj_path + ".syms"});
+            cs.pipe_fd = -1;
+        }
+    }
     parse_setup.extra_rt_syms.clear();
+    parse_setup.shard_defined_syms.clear();
+    parse_setup.shard_undef_syms.clear();
 #if defined(FTL_OS_MACOS)
     if (!opt.native_obj_inputs.empty() && !opt.assembly && !object) {
         Ftl::Macos::NativeObjSet pre_objs;
@@ -3491,7 +3506,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 #endif
     Program prog = parse(lx, user_start, cxx);
     parse_setup.shared_lib = false;
-    parse_setup.extra_rt_pipe_fd = -1;
+    parse_setup.extra_rt_pipes.clear();
     parse_setup.extra_rt_syms.clear();
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3542,6 +3557,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         diag_summary();
         return 0;
     }
+    UnorderedSet<const Func*> root_set(prog.roots.begin(), prog.roots.end());
+    auto add_root = [&](Func* f) {
+        if (root_set.insert(f).second) prog.roots.push_back(f);
+    };
     if constexpr (Ftl::target_has_host_names)
         for (const String& name : opt.exports) {
             auto it = find_if(prog.funcs, [&](const Func* f) {
@@ -3549,53 +3568,55 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             });
             if (it == prog.funcs.end()) fatal("-Wl,--export={}: no function '{}' is defined", name, name);
             prog.host_names[*it][2] = interner().intern(name) + 1;
-            if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
+            add_root(*it);
         }
 #if defined(FTL_OS_MACOS)
     Unique<Ftl::Macos::NativeObjSet> native_objs;
-    if (opt.c_child_pid > 0) {
-        int st = 0;
-        while (::waitpid(opt.c_child_pid, &st, 0) < 0 && errno == EINTR) {}
-        opt.c_child_pid = -1;
-        if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
-            ::unlink(opt.c_child_obj_path.c_str());
-            return 77;
-        }
-        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-            ::unlink(opt.c_child_obj_path.c_str());
-            return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
-        }
-        native_objs = std::make_unique<Ftl::Macos::NativeObjSet>();
-        String err;
-        String bytes = read_file(opt.c_child_obj_path.c_str());
-        ::unlink(opt.c_child_obj_path.c_str());
-        if (!native_objs->add_file(opt.c_child_obj_path, bytes, false, err)) Ftl::fatal("%s", err.c_str());
-    }
     if (!opt.native_obj_inputs.empty() && !opt.assembly) {
-        if (!native_objs) native_objs = std::make_unique<Ftl::Macos::NativeObjSet>();
+        native_objs = std::make_unique<Ftl::Macos::NativeObjSet>();
         for (const auto& [opath, is_arch] : opt.native_obj_inputs) {
             String err;
             String bytes = read_file(opath.c_str());
             if (!native_objs->add_file(opath, bytes, is_arch, err)) Ftl::fatal("%s", err.c_str());
         }
     }
-    if (native_objs && !native_objs->empty()) {
-        // Ensure FTLC extern "C" functions referenced by eager native .o files are rooted before IR::lower.
+    const bool has_deferred_shards = !opt.child_shards.empty();
+    if ((native_objs && !native_objs->empty()) || has_deferred_shards) {
+        // Ensure FTLC functions referenced by eager native .o files or child shards are rooted before IR::lower.
         StringSet eager_undefs;
-        for (const auto& obj : native_objs->objects)
-            for (const auto& s : obj->symbols)
-                if ((s.type & 0xe0u) == 0 && s.is_undef() && s.name.starts_with('_'))
-                    eager_undefs.insert(s.name.substr(1));
+        bool has_cxx_undefs = false;
+        if (native_objs) {
+            for (const auto& obj : native_objs->objects)
+                for (const auto& s : obj->symbols)
+                    if ((s.type & 0xe0u) == 0 && s.is_undef() && s.name.starts_with('_')) {
+                        String cn = s.name.substr(1);
+                        if (cn.starts_with("__ftl_cxx_")) has_cxx_undefs = true;
+                        eager_undefs.insert(std::move(cn));
+                    }
+        }
+        for (const String& cn : parse_setup.shard_undef_syms) {
+            if (parse_setup.shard_defined_syms.contains(cn)) continue;
+            if (cn.starts_with("__ftl_cxx_")) has_cxx_undefs = true;
+            eager_undefs.insert(cn);
+        }
         if (!eager_undefs.empty()) {
-            bool has_rt_objs = !opt.c_child_obj_path.empty() || !opt.native_obj_inputs.empty();
+            bool has_rt_objs = has_deferred_shards || !opt.native_obj_inputs.empty();
             for (Func* f : prog.funcs) {
                 if (!f->body || (f->attrs & Ftl::FnAttr::Internal)) continue;
                 if (f->runtime && !f->user_def && (!has_rt_objs || (f->ty && f->ty->variadic))) continue;
-                if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
+                if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) {
+                    if (has_cxx_undefs && (f->cls || f->ns) && !f->dispatcher && !f->fp_thunk
+                        && eager_undefs.contains(IR::cxx_mangle_func(f)))
+                        add_root(f);
+                    else if (!f->cls && !f->ns && !f->dispatcher && !f->fp_thunk
+                        && eager_undefs.contains(String(interner().name(f->name))))
+                        add_root(f);
+                    continue;
+                }
                 StringView n = interner().name(f->name);
                 if (f->extern_c)
                     if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
-                if (eager_undefs.contains(String(n)) && !contains(prog.roots, f)) prog.roots.push_back(f);
+                if (eager_undefs.contains(String(n))) add_root(f);
             }
         }
     }
@@ -3610,7 +3631,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             });
             if (it != prog.funcs.end()) {
                 if (!opt.emit_macho_obj) prog.host_names[*it][2] = interner().intern(name) + 1;
-                if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
+                add_root(*it);
             }
         }
         if (opt.exports.empty()) {
@@ -3620,7 +3641,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     continue;
                 auto hit = prog.host_names.find(f);
                 if (hit != prog.host_names.end() && hit->second[2]) {
-                    if (!contains(prog.roots, f)) prog.roots.push_back(f);
+                    add_root(f);
                     continue;
                 }
                 if (cxx && !f->c_linkage && !f->extern_c) continue;
@@ -3632,7 +3653,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     if (!Ftl::Macos::CAbiAst::from_func(f).valid) continue;
                     prog.host_names[f][2] = interner().intern(n) + 1;
                 }
-                if (!contains(prog.roots, f)) prog.roots.push_back(f);
+                add_root(f);
             }
         }
     }
@@ -3649,8 +3670,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         };
         bool by_name = opt.reactor && any_of(prog.funcs, [&](const Func* f) { return f->body && exported(f); });
         for (Func* f : prog.funcs)
-            if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit && (!by_name || exported(f)))
-                if (!contains(prog.roots, f)) prog.roots.push_back(f);
+            if (f->body && !f->runtime && !f->dispatcher
+                && (!f->implicit || opt.emit_macho_obj)
+                && (!by_name || exported(f)))
+                add_root(f);
     }
     Vec<Plugin::Emitted> emitted;
     if (!emitters.empty() && !opt.emit_ir) {
@@ -3683,8 +3706,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
-    lo.has_dylibs = !opt.dylibs.empty() || !opt.native_obj_inputs.empty() || (native_objs && !native_objs->empty()) || opt.shared_lib;
+    lo.has_dylibs = !opt.dylibs.empty() || !opt.native_obj_inputs.empty() || has_deferred_shards
+        || (native_objs && !native_objs->empty()) || opt.shared_lib;
     lo.relocatable = opt.emit_macho_obj;
+    lo.has_native_objs = ((!opt.native_obj_inputs.empty() && native_objs && !native_objs->empty())
+        || any_of(opt.child_shards, [](const auto& cs) { return cs.is_cxx; }));
 #if defined(FTL_OS_MACOS)
     Vec<Pair<const Ftl::Var*, Ftl::Func*>> undefined_vars;
     if (lo.link && lo.has_dylibs) lo.undefined_vars = &undefined_vars;
@@ -3700,9 +3726,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.install_name = opt.install_name;
     if (opt.emit_macho_obj) {
         StringSet export_names, internal_rt_funcs;
+        UnorderedMap<String, u32> rt_name_count;
         for (const Func* f : prog.funcs) {
-            if (f->runtime && !f->user_def && (f->attrs & Ftl::FnAttr::Internal)) {
-                internal_rt_funcs.insert(String(interner().name(f->name)));
+            if (f->runtime && !f->user_def) {
+                ++rt_name_count[String(interner().name(f->name))];
+                if (f->is_static || (f->attrs & Ftl::FnAttr::Internal))
+                    internal_rt_funcs.insert(String(interner().name(f->name)));
                 continue;
             }
             if (!f->body || (f->runtime && !f->user_def) || f->dispatcher || f->implicit
@@ -3713,7 +3742,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             export_names.insert(String(n));
         }
         for (IR::Function* f : mod.funcs) {
-            bool is_cxx_export = f->name.starts_with("__ftl_cxx_") && !f->declared_inline && !f->in_class;
+            bool is_cxx_export = f->name.starts_with("__ftl_cxx_");
             if ((!f->is_runtime || f->user_body) && !f->blocks.empty() && (export_names.contains(f->name) || is_cxx_export))
                 mod.host_exports.push_back({f, f->name});
         }
@@ -3725,11 +3754,20 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (f->declared_inline || f->always_inline || f->is_va || (f->attrs & Ftl::FnAttr::Internal)) return false;
             StringView n = f->name;
             if (internal_rt_funcs.contains(String(n))) return false;
+            if (auto it = rt_name_count.find(String(n)); it != rt_name_count.end() && it->second > 1) return false;
             if (n.find("::") != StringView::npos || n.find('<') != StringView::npos) return false;
-            if (n.starts_with("__builtin_") || n.starts_with("S_IS") || n.starts_with("__ftl_cb.")
-                || n.starts_with("__ftl_export.") || n.starts_with("__ftl_fnptr") || n.starts_with("__ftl_u128_")
-                || n == "__ftl_callable_manage" || n == "__ftl_warn" || n.starts_with("__ftl_rx_")
-                || n == "__ftl_zone_size" || n == "__ftl_execl" || n == "__ftl_getserv" || n == "__ftl_servent_r"
+            if (n.starts_with("__ftl_")) {
+                return n.starts_with("__ftl_alloc") || n.starts_with("__ftl_node_") || n.starts_with("__ftl_vec_")
+                    || n.starts_with("__ftl_str_usable") || n.starts_with("__ftl_thread_") || n.starts_with("__ftl_mutex_")
+                    || n.starts_with("__ftl_cond_") || n.starts_with("__ftl_futex_") || n == "__ftl_hw_threads"
+                    || n.starts_with("__ftl_exc_") || n.starts_with("__ftl_throw_") || n.starts_with("__ftl_uncaught")
+                    || n.starts_with("__ftl_cap_") || n.starts_with("__ftl_exit") || n.starts_with("__ftl_atexit")
+                    || n.starts_with("__ftl_clock_") || n.starts_with("__ftl_sys_") || n.starts_with("__ftl_sig_")
+                    || n.starts_with("__ftl_fd_") || n.starts_with("__ftl_stdio_") || n.starts_with("__ftl_tls_")
+                    || n.starts_with("__ftl_errno_") || n.starts_with("__ftl_host_") || n.starts_with("__ftl_cxa_")
+                    || n.starts_with("__ftl_guard_") || n.starts_with("__ftl_um_");
+            }
+            if (n.starts_with("__builtin_") || n.starts_with("S_IS")
                 || n.starts_with("malloc_zone_") || n.starts_with("malloc_default_")
                 || n.starts_with("malloc_create_") || n.starts_with("malloc_destroy_") || n.starts_with("malloc_set_"))
                 return false;
@@ -3746,8 +3784,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         StringSet rt_funcs, rt_vars;
         UnorderedMap<String, IR::Function*> tls_getters;
-        auto get_tls_getter = [&](const String& gname) -> IR::Function* {
-            String fn_name = (gname == "errno") ? String("__ftl_errno_loc") : ("__ftl_tls_loc_" + gname);
+        auto get_tls_getter = [&](const String& gname, u32 sz = 0, u32 al = 0) -> IR::Function* {
+            String fn_name = (gname == "errno") ? String("__ftl_errno_loc")
+                : (sz > 0 ? ("__ftl_tls_alloc_" + std::to_string(sz) + "_" + std::to_string(al ? al : 8) + "_" + gname)
+                          : ("__ftl_tls_loc_" + gname));
             auto [it, fresh] = tls_getters.try_emplace(fn_name, nullptr);
             if (fresh) {
                 auto* fn = new IR::Function;
@@ -3767,10 +3807,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     if (i->op == IR::Op::GlobalAddr && i->imm >= 0 && usize(i->imm) < mod.globals.size()) {
                         i32 gi = i32(i->imm);
                         if (mod.globals[usize(gi)].tls) {
-                            const String& gn = mod.globals[usize(gi)].name;
-                            if (!gn.empty()) {
+                            const auto& gl = mod.globals[usize(gi)];
+                            if (!gl.name.empty()) {
+                                bool shard_local = gl.name.find('.') != String::npos;
                                 i->set_op(IR::Op::Call);
-                                i->callee = get_tls_getter(gn);
+                                i->callee = get_tls_getter(gl.name, shard_local ? u32(gl.size) : 0, shard_local ? u32(gl.align) : 0);
                             } else if (!f->is_runtime || f->user_body) {
                                 if (opt.rt_pipe_fd >= 0) ::close(opt.rt_pipe_fd);
                                 ::_exit(77);
@@ -3797,19 +3838,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                         mod.reloc_ext_vars[gr.global_index] = "_" + gn;
                     }
                 }
-        }
-        if (opt.rt_pipe_fd >= 0) {
-            String msg;
-            for (const String& n : rt_funcs) msg += 'F', msg += n, msg += '\n';
-            for (const String& n : rt_vars) msg += 'V', msg += n, msg += '\n';
-            usize off = 0;
-            while (off < msg.size()) {
-                isize w = ::write(opt.rt_pipe_fd, msg.data() + off, msg.size() - off);
-                if (w <= 0) break;
-                off += usize(w);
-            }
-            ::close(opt.rt_pipe_fd);
-            opt.rt_pipe_fd = -1;
         }
         for (IR::Function* f : mod.funcs)
             if (f != mod.main && is_ext_rt_func(f)) {
@@ -3844,10 +3872,56 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             mod.host_var_exports.push_back({g->id, opt.emit_macho_obj ? cxx_var_sym(gn) : String(gn)});
         }
     }
+    if (opt.emit_macho_obj && opt.rt_pipe_fd >= 0) {
+        String msg;
+        msg.reserve(8192);
+        StringSet sent_e, sent_u, sent_f;
+        for (const auto& [_, ename] : mod.host_exports)
+            if (sent_e.insert(ename).second) msg += 'E', msg += ename, msg += '\n';
+        for (const auto& [_, ename] : mod.host_var_exports)
+            if (sent_e.insert(ename).second) msg += 'E', msg += ename, msg += '\n';
+        for (const IR::UndefinedUse& u : undefined_uses)
+            if (sent_u.insert(u.irf->name).second) msg += 'U', msg += u.irf->name, msg += '\n';
+        for (const auto& [v, _] : undefined_vars)
+            if (String vn = cxx_var_sym(interner().name(v->name)); sent_u.insert(vn).second)
+                msg += 'U', msg += vn, msg += '\n';
+        for (const auto& es : mod.ext_fn_var_slots)
+            if (sent_u.insert(es.symbol).second) msg += 'U', msg += es.symbol, msg += '\n';
+        for (const char* b : {"memcpy", "memset", "memmove"})
+            if (sent_f.insert(b).second) msg += 'F', msg += b, msg += '\n';
+        for (const auto& [_, sym] : mod.reloc_ext_vars)
+            if (sym.size() > 1 && sym[0] == '_') msg += 'V', msg += sym.substr(1), msg += '\n';
+        for (IR::Function* f : mod.funcs)
+            for (IR::Block* b : f->blocks)
+                for (IR::Inst* i : b->insts)
+                    if (i->op == IR::Op::Call && i->callee && i->callee->undefined && i->callee->is_runtime
+                        && sent_f.insert(i->callee->name).second)
+                        msg += 'F', msg += i->callee->name, msg += '\n';
+        write_whole(opt.output + ".syms", msg);
+        char ready = '1';
+        [[maybe_unused]] isize _w = ::write(opt.rt_pipe_fd, &ready, 1);
+        ::close(opt.rt_pipe_fd);
+        opt.rt_pipe_fd = -1;
+    }
+    if (has_deferred_shards && !parse_setup.shard_defined_syms.empty()) {
+        erase_if(undefined_uses, [&](const IR::UndefinedUse& u) {
+            if (!parse_setup.shard_defined_syms.contains(u.irf->name)) return false;
+            mod.native_obj_funcs[u.irf] = "_" + u.irf->name;
+            return true;
+        });
+        erase_if(undefined_vars, [&](const Pair<const Ftl::Var*, Ftl::Func*>& uv) {
+            String vname = cxx_var_sym(interner().name(uv.first->name));
+            if (!parse_setup.shard_defined_syms.contains(vname)) return false;
+            mod.native_obj_vars[uv.first->id] = "_" + vname;
+            return true;
+        });
+        for (const auto& es : mod.ext_fn_var_slots)
+            if (parse_setup.shard_defined_syms.contains(es.symbol)) mod.native_obj_vars[es.global] = "_" + es.symbol;
+    }
     if (native_objs) {
         StringSet wanted;
         for (const IR::UndefinedUse& u : undefined_uses) wanted.insert("_" + u.irf->name);
-        for (auto [v, _] : undefined_vars) wanted.insert("_" + String(interner().name(v->name)));
+        for (auto [v, _] : undefined_vars) wanted.insert("_" + cxx_var_sym(interner().name(v->name)));
         for (const auto& es : mod.ext_fn_var_slots) wanted.insert("_" + es.symbol);
         native_objs->pull_archives(wanted);
         if (!native_objs->empty()) {
@@ -3857,9 +3931,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 return true;
             });
             erase_if(undefined_vars, [&](const Pair<const Ftl::Var*, Ftl::Func*>& uv) {
-                StringView vname = interner().name(uv.first->name);
+                String vname = cxx_var_sym(interner().name(uv.first->name));
                 if (!native_objs->defines_c(vname)) return false;
-                mod.native_obj_vars[uv.first->id] = "_" + String(vname);
+                mod.native_obj_vars[uv.first->id] = "_" + vname;
                 return true;
             });
             for (const auto& es : mod.ext_fn_var_slots)
@@ -3888,6 +3962,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if ((s.type & 0xe0u) == 0 && s.is_undef() && s.name.starts_with('_')
                     && !native_objs->defined.contains(s.name))
                     needed.insert(s.name.substr(1));
+    }
+    if (has_deferred_shards) {
+        for (const String& u : parse_setup.shard_undef_syms)
+            if (!parse_setup.shard_defined_syms.contains(u)) needed.insert(u);
     }
     if (!opt.dylibs.empty() && !needed.empty()) {
         ensure_dylibs();
@@ -3946,20 +4024,24 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     });
     erase_if(undefined_vars, [](const Pair<const Ftl::Var*, Ftl::Func*>& uv) { return uv.first->weak_undef; });
 
-    if (native_objs && !native_objs->empty()) {
+    if ((native_objs && !native_objs->empty()) || has_deferred_shards) {
         IR::Function* attach = nullptr;
         for (IR::Function* fn : mod.funcs)
             if (fn->is_runtime && fn->name == "__ftl_host_attach_if_needed") {
                 attach = fn;
                 break;
             }
-        bool has_rt_objs = !opt.c_child_obj_path.empty() || !opt.native_obj_inputs.empty();
+        bool has_rt_objs = has_deferred_shards || !opt.native_obj_inputs.empty();
+        UnorderedMap<String, IR::Function*> ftlc_cxx_funcs;
+        for (IR::Function* cand : mod.funcs)
+            if (!cand->blocks.empty() && cand->name.starts_with("__ftl_cxx_"))
+                ftlc_cxx_funcs.try_emplace("_" + cand->name, cand);
         UnorderedMap<String, Func*> ftlc_c_funcs;
         for (Func* f : prog.funcs) {
             if (!f->body || !f->lower_node || (f->attrs & Ftl::FnAttr::Internal))
                 continue;
             if (f->runtime && !f->user_def && (!has_rt_objs || (f->ty && f->ty->variadic))) continue;
-            if (!f->runtime && cxx && !f->c_linkage && !f->extern_c) continue;
+            if (!f->runtime && cxx && !f->c_linkage && !f->extern_c && (f->cls || f->ns || !has_rt_objs)) continue;
             StringView n = interner().name(f->name);
             if (f->extern_c)
                 if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
@@ -3972,79 +4054,123 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             StringView gn = interner().name(g->name);
             bool is_rt = gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ" || gn.starts_with("__ftl_");
             if (!has_rt_objs && !prog.external_vars.contains(g)) continue;
-            if (has_rt_objs && !is_rt && !prog.external_vars.contains(g)) continue;
-            if (gn.empty() || (!is_rt && gn.starts_with("__")) || gn.find_first_of(".<> :") != StringView::npos) continue;
+            if (has_rt_objs && !is_rt && !prog.external_vars.contains(g)
+                && !(gn.find("::") != StringView::npos && gn.find('.') == StringView::npos))
+                continue;
+            if (gn.empty() || (!is_rt && gn.starts_with("__"))) continue;
+            if (gn.find("::") != StringView::npos && gn.find('.') == StringView::npos) {
+                ftlc_c_vars.try_emplace("_" + cxx_var_sym(gn), g->id);
+                continue;
+            }
+            if (gn.find_first_of(".<> :") != StringView::npos) continue;
             ftlc_c_vars.try_emplace("_" + String(gn), g->id);
         }
-        for (const auto& obj : native_objs->objects) {
-            for (const auto& s : obj->symbols) {
-                if ((s.type & 0xe0u) != 0 || !s.is_undef() || s.name.empty() || native_objs->defined.contains(s.name))
-                    continue;
-                if (mod.ftlc_exports_for_obj.contains(s.name) || mod.ftlc_vars_for_obj.contains(s.name)
-                    || mod.obj_dylib_imports.contains(s.name))
-                    continue;
-                if (has_rt_objs && (s.name == "___ftl_errno_loc" || s.name.starts_with("___ftl_tls_loc_"))) {
-                    String target_g = (s.name == "___ftl_errno_loc") ? String("errno") : s.name.substr(15);
-                    i32 tls_gi = -1;
+        auto resolve_undef_sym = [&](const String& sym_name, bool is_weak) {
+            if (sym_name.empty()) return;
+            if (native_objs && native_objs->defined.contains(sym_name)) return;
+            if (sym_name.size() > 1 && sym_name[0] == '_' && parse_setup.shard_defined_syms.contains(sym_name.substr(1)))
+                return;
+            if (mod.ftlc_exports_for_obj.contains(sym_name) || mod.ftlc_vars_for_obj.contains(sym_name)
+                || mod.obj_dylib_imports.contains(sym_name))
+                return;
+            if (has_rt_objs && (sym_name == "___ftl_errno_loc" || sym_name.starts_with("___ftl_tls_loc_")
+                                || sym_name.starts_with("___ftl_tls_alloc_"))) {
+                i32 tls_gi = -1;
+                if (sym_name.starts_with("___ftl_tls_alloc_")) {
+                    StringView rest = StringView(sym_name).substr(17);
+                    usize u1 = rest.find('_');
+                    usize u2 = u1 == StringView::npos ? StringView::npos : rest.find('_', u1 + 1);
+                    u32 sz = u1 == StringView::npos ? 64 : u32(std::strtoul(String(rest.substr(0, u1)).c_str(), nullptr, 10));
+                    u32 al = u2 == StringView::npos ? 8 : u32(std::strtoul(String(rest.substr(u1 + 1, u2 - u1 - 1)).c_str(), nullptr, 10));
+                    tls_gi = i32(mod.globals.size());
+                    IR::Global& ng = mod.globals.emplace_back();
+                    ng.name = sym_name.substr(1);
+                    ng.tls = true;
+                    ng.zero = true;
+                    ng.size = std::max<u32>(sz, 8);
+                    ng.align = std::max<u32>(al, 8);
+                } else {
+                    String target_g = (sym_name == "___ftl_errno_loc") ? String("errno") : sym_name.substr(15);
                     for (usize gi = 0; gi < mod.globals.size(); ++gi)
                         if (mod.globals[gi].tls && mod.globals[gi].name == target_g) {
                             tls_gi = i32(gi);
                             break;
                         }
-                    if (tls_gi >= 0) {
-                        auto* fn = new IR::Function;
-                        fn->name = s.name.substr(1);
-                        fn->ret_ty = IR::Ty::I64;
-                        fn->is_runtime = true;
-                        auto* b = fn->new_block();
-                        IR::Inst* ga = fn->new_inst(IR::Op::GlobalAddr, IR::Ty::I64);
-                        ga->imm = tls_gi;
-                        ga->block = b;
-                        b->insts.push_back(ga);
-                        IR::Inst* ret = fn->new_inst(IR::Op::Ret, IR::Ty::None);
-                        ret->ops.push_back(ga);
-                        ret->block = b;
-                        b->insts.push_back(ret);
-                        mod.funcs.push_back(fn);
-                        mod.ftlc_exports_for_obj[s.name] = fn;
-                        continue;
+                    if (tls_gi < 0) {
+                        tls_gi = i32(mod.globals.size());
+                        IR::Global& ng = mod.globals.emplace_back();
+                        ng.name = target_g;
+                        ng.tls = true;
+                        ng.zero = true;
+                        ng.size = 64;
+                        ng.align = 16;
                     }
                 }
-                if (auto fit = ftlc_c_funcs.find(s.name); fit != ftlc_c_funcs.end()) {
-                    Func* f = fit->second;
-                    IR::Function* target_irf = nullptr;
-                    for (IR::Function* cand : mod.funcs)
-                        if (cand->name == interner().name(f->name)) {
-                            target_irf = cand;
-                            break;
-                        }
-                    if (target_irf) {
-                        if (has_rt_objs && f->runtime) {
-                            mod.ftlc_exports_for_obj[s.name] = target_irf;
-                        } else {
-                            IR::Function* w = IR::host_wrapper(target_irf, attach, f, &mod);
-                            mod.funcs.push_back(w);
-                            mod.ftlc_exports_for_obj[s.name] = w;
-                        }
-                        continue;
-                    }
+                if (tls_gi >= 0) {
+                    auto* fn = new IR::Function;
+                    fn->name = sym_name.substr(1);
+                    fn->ret_ty = IR::Ty::I64;
+                    fn->is_runtime = true;
+                    auto* b = fn->new_block();
+                    IR::Inst* ga = fn->new_inst(IR::Op::GlobalAddr, IR::Ty::I64);
+                    ga->imm = tls_gi;
+                    ga->block = b;
+                    b->insts.push_back(ga);
+                    IR::Inst* ret = fn->new_inst(IR::Op::Ret, IR::Ty::None);
+                    ret->ops.push_back(ga);
+                    ret->block = b;
+                    b->insts.push_back(ret);
+                    mod.funcs.push_back(fn);
+                    mod.ftlc_exports_for_obj[sym_name] = fn;
+                    return;
                 }
-                if (auto vit = ftlc_c_vars.find(s.name); vit != ftlc_c_vars.end()) {
-                    mod.ftlc_vars_for_obj[s.name] = vit->second;
-                    continue;
-                }
-                if (!opt.dylibs.empty() && s.name.starts_with('_')) {
-                    ensure_dylibs();
-                    String cname = s.name.substr(1);
-                    if (const Ftl::Macos::DylibId* id = dylibs.lookup(cname, needed)) {
-                        mod.obj_dylib_imports[s.name] = {id->name, cname};
-                        if (s.is_weak_ref()) mod.obj_weak_imports.insert(s.name);
-                        mod.dylib_versions[id->name] = {id->current_ver, id->compat_ver};
-                        continue;
-                    }
-                }
-                if (s.is_weak_ref()) mod.obj_weak_imports.insert(s.name);
             }
+            if (auto xit = ftlc_cxx_funcs.find(sym_name); xit != ftlc_cxx_funcs.end()) {
+                mod.ftlc_exports_for_obj[sym_name] = xit->second;
+                return;
+            }
+            if (auto fit = ftlc_c_funcs.find(sym_name); fit != ftlc_c_funcs.end()) {
+                Func* f = fit->second;
+                IR::Function* target_irf = nullptr;
+                for (IR::Function* cand : mod.funcs)
+                    if (cand->name == interner().name(f->name)) {
+                        target_irf = cand;
+                        break;
+                    }
+                if (target_irf) {
+                    if (has_rt_objs && f->runtime) {
+                        mod.ftlc_exports_for_obj[sym_name] = target_irf;
+                    } else {
+                        IR::Function* w = IR::host_wrapper(target_irf, attach, f, &mod);
+                        mod.funcs.push_back(w);
+                        mod.ftlc_exports_for_obj[sym_name] = w;
+                    }
+                    return;
+                }
+            }
+            if (auto vit = ftlc_c_vars.find(sym_name); vit != ftlc_c_vars.end()) {
+                mod.ftlc_vars_for_obj[sym_name] = vit->second;
+                return;
+            }
+            if (!opt.dylibs.empty() && sym_name.starts_with('_')) {
+                ensure_dylibs();
+                String cname = sym_name.substr(1);
+                if (const Ftl::Macos::DylibId* id = dylibs.lookup(cname, needed)) {
+                    mod.obj_dylib_imports[sym_name] = {id->name, cname};
+                    if (is_weak) mod.obj_weak_imports.insert(sym_name);
+                    mod.dylib_versions[id->name] = {id->current_ver, id->compat_ver};
+                    return;
+                }
+            }
+            if (is_weak) mod.obj_weak_imports.insert(sym_name);
+        };
+        if (native_objs) {
+            for (const auto& obj : native_objs->objects)
+                for (const auto& s : obj->symbols)
+                    if ((s.type & 0xe0u) == 0 && s.is_undef()) resolve_undef_sym(s.name, s.is_weak_ref());
+        }
+        if (has_deferred_shards) {
+            for (const String& u : parse_setup.shard_undef_syms) resolve_undef_sym("_" + u, false);
         }
         mod.native_objs = std::move(native_objs);
     }
@@ -4192,6 +4318,49 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if (cache_session) cache_session->inputs_done();
+#if defined(FTL_OS_MACOS)
+    if (has_deferred_shards) {
+        int fail_rc = 0;
+        for (auto& cs : opt.child_shards) {
+            if (cs.pid <= 0) continue;
+            int st = 0;
+            while (::waitpid(cs.pid, &st, 0) < 0 && errno == EINTR) {}
+            cs.pid = -1;
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
+                if (!fail_rc) fail_rc = 77;
+            } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                fail_rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+            }
+        }
+        if (fail_rc) {
+            for (const auto& cs : opt.child_shards) ::unlink(cs.obj_path.c_str());
+            return fail_rc;
+        }
+        if (!mod.native_objs) mod.native_objs = std::make_unique<Ftl::Macos::NativeObjSet>();
+        for (const auto& cs : opt.child_shards) {
+            String err;
+            String bytes = read_file(cs.obj_path.c_str());
+            ::unlink(cs.obj_path.c_str());
+            if (!mod.native_objs->add_file(cs.obj_path, bytes, false, err)) Ftl::fatal("%s", err.c_str());
+        }
+        if (!opt.dylibs.empty()) {
+            for (const auto& obj : mod.native_objs->objects)
+                for (const auto& s : obj->symbols) {
+                    if ((s.type & 0xe0u) != 0 || !s.is_undef() || !s.name.starts_with('_')) continue;
+                    if (mod.native_objs->defined.contains(s.name) || mod.ftlc_exports_for_obj.contains(s.name)
+                        || mod.ftlc_vars_for_obj.contains(s.name) || mod.obj_dylib_imports.contains(s.name))
+                        continue;
+                    ensure_dylibs();
+                    String cname = s.name.substr(1);
+                    if (const Ftl::Macos::DylibId* id = dylibs.lookup(cname, needed)) {
+                        mod.obj_dylib_imports[s.name] = {id->name, cname};
+                        if (s.is_weak_ref()) mod.obj_weak_imports.insert(s.name);
+                        mod.dylib_versions[id->name] = {id->current_ver, id->compat_ver};
+                    }
+                }
+        }
+    }
+#endif
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
     exe.write(opt.output.c_str());
@@ -4937,25 +5106,32 @@ int compile_main(Options& opt) {
 #if defined(FTL_OS_MACOS) && defined(FTL_ARCH_A64)
     if (!opt.compile_only && !opt.assembly && !opt.emit_ir && !opt.preprocess && !opt.shared_lib
         && opt.pgo == Options::Pgo::None && !sanitize.checks && opt.facts.empty() && !opt.reactor
-        && !std::getenv("FTLC_NO_CONCURRENT_C")) {
+        && !std::getenv("FTLC_NO_CONCURRENT_C") && Ftl::jobs() >= 4) {
         usize n_c = 0, n_cxx = 0;
         for (const Unit& u : units) (u.cxx ? n_cxx : n_c)++;
-        if (n_c > 0 && n_cxx > 0) {
-            Vec<Unit> cxx_units;
-            StringSet c_paths, drop_inputs;
-            cxx_units.reserve(n_cxx);
-            for (const Unit& u : units) {
-                if (u.cxx) cxx_units.push_back(u);
-                else {
-                    c_paths.insert(u.path);
-                    if (!u.shown.empty()) c_paths.insert(u.shown);
-                }
+        const bool do_c_shard = n_c > 0 && n_cxx > 0;
+        usize cxx_shards = 1;
+        if (n_cxx >= 12 && opt.opt_level > 0 && !std::getenv("FTLC_NO_CXX_SHARD")) {
+            u64 total_cxx_bytes = 0;
+            for (const Unit& u : units)
+                if (u.cxx) total_cxx_bytes += u.src.size();
+            if (total_cxx_bytes >= 128 * 1024) cxx_shards = 2;
+            if (const char* env_s = std::getenv("FTLC_CXX_SHARDS")) {
+                int v = std::atoi(env_s);
+                if (v >= 1 && v <= 4) cxx_shards = usize(v);
             }
-            for (const char* in : opt.inputs)
-                if (!c_paths.contains(String(in)) && !c_paths.contains(canonical_path(in))) drop_inputs.insert(String(in));
-            int pfd[2];
-            if (::pipe(pfd) == 0) {
-                String cobj = Ftl::temp_root() + "/ftlc-cobj-" + std::to_string(getpid()) + ".o";
+        }
+        if (do_c_shard || cxx_shards > 1) {
+            auto spawn_shard = [&](const StringSet& keep_paths, bool is_c_shard, const char* threads_str,
+                                   usize shard_idx, Vec<Options::ChildShard>& out) -> bool {
+                StringSet drop_inputs;
+                for (const char* in : opt.inputs)
+                    if (!keep_paths.contains(String(in)) && !keep_paths.contains(canonical_path(in)))
+                        drop_inputs.insert(String(in));
+                int pfd[2];
+                if (::pipe(pfd) != 0) return false;
+                String cobj = Ftl::temp_root() + "/ftlc-shard-" + std::to_string(getpid()) + "-"
+                            + std::to_string(shard_idx) + ".o";
                 Vec<String> cargs;
                 cargs.push_back(main_argv[0]);
                 for (int ai = 1; ai < main_argc; ++ai) {
@@ -4966,7 +5142,7 @@ int compile_main(Options& opt) {
                     if (a.starts_with("-l") && a.size() > 2) continue;
                     if (a == "-L" && ai + 1 < main_argc) { ++ai; continue; }
                     if (a.starts_with("-L") && a.size() > 2) continue;
-                    if (a.starts_with("-std=c++") || a.starts_with("-std=gnu++")) continue;
+                    if (is_c_shard && (a.starts_with("-std=c++") || a.starts_with("-std=gnu++"))) continue;
                     if (a == "--time") continue;
                     if (a.ends_with(".o") || a.ends_with(".a")) continue;
                     if (drop_inputs.contains(String(a))) continue;
@@ -4983,19 +5159,144 @@ int compile_main(Options& opt) {
                 pid_t pid = ::fork();
                 if (pid == 0) {
                     ::close(pfd[0]);
-                    if (!std::getenv("FTLC_THREADS")) ::setenv("FTLC_THREADS", "4", 0);
+                    if (!std::getenv("FTLC_THREADS")) ::setenv("FTLC_THREADS", threads_str, 0);
                     ::execvp(main_argv[0], cargv.data());
                     ::_exit(127);
-                } else if (pid > 0) {
+                }
+                if (pid > 0) {
                     ::close(pfd[1]);
-                    Options popt = opt;
-                    popt.c_child_pid = pid;
-                    popt.c_child_pipe_fd = pfd[0];
-                    popt.c_child_obj_path = cobj;
-                    int rc = compile(popt, &cxx_units, nullptr);
-                    if (rc != 77) return rc;
-                } else {
-                    ::close(pfd[0]), ::close(pfd[1]);
+                    out.push_back({pid, pfd[0], cobj, !is_c_shard});
+                    return true;
+                }
+                ::close(pfd[0]), ::close(pfd[1]);
+                return false;
+            };
+
+            Options popt = opt;
+            Vec<Unit> parent_units;
+            usize shard_idx = 0;
+            bool ok = true;
+            if (do_c_shard) {
+                StringSet c_paths;
+                for (const Unit& u : units)
+                    if (!u.cxx) {
+                        c_paths.insert(u.path);
+                        if (!u.shown.empty()) c_paths.insert(u.shown);
+                    }
+                ok = spawn_shard(c_paths, true, cxx_shards > 1 ? "2" : "4", shard_idx++, popt.child_shards);
+            }
+            if (ok && cxx_shards > 1) {
+                Vec<const Unit*> cxx_list;
+                for (const Unit& u : units)
+                    if (u.cxx) cxx_list.push_back(&u);
+                Vec<Vec<const Unit*>> buckets(cxx_shards);
+                Vec<u64> bucket_cost(cxx_shards, 0);
+                auto unit_weight = [](const Unit* u) -> u64 {
+                    return 16384 + std::min<u64>(u->src.size(), 262144);
+                };
+                // Find longest common directory prefix across all C++ units to identify top-level subtrees.
+                String common_dir;
+                for (const Unit* u : cxx_list) {
+                    usize sl = u->path.rfind('/');
+                    String d = sl == String::npos ? String() : u->path.substr(0, sl + 1);
+                    if (common_dir.empty() && u == cxx_list.front()) common_dir = d;
+                    else {
+                        usize k = 0, lim = min(common_dir.size(), d.size());
+                        while (k < lim && common_dir[k] == d[k]) ++k;
+                        while (k > 0 && common_dir[k - 1] != '/') --k;
+                        common_dir.resize(k);
+                    }
+                }
+                auto subtree_of = [&](const String& p) -> String {
+                    StringView v = p;
+                    if (v.starts_with(common_dir)) v.remove_prefix(common_dir.size());
+                    usize sl = v.find('/');
+                    return sl == StringView::npos ? String() : String(v.substr(0, sl));
+                };
+                // Put any file likely defining main() into bucket 0 (parent).
+                auto has_main_def = [](const String& s) -> bool {
+                    for (usize p = 0; (p = s.find("main", p)) != String::npos; p += 4) {
+                        if (p > 0 && (std::isalnum(u8(s[p - 1])) || s[p - 1] == '_' || s[p - 1] == ':')) continue;
+                        usize q = p + 4;
+                        while (q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
+                        if (q < s.size() && s[q] == '(') return true;
+                    }
+                    return false;
+                };
+                Vec<const Unit*> rest;
+                String main_tree;
+                for (const Unit* u : cxx_list) {
+                    if (has_main_def(u->src)) {
+                        buckets[0].push_back(u);
+                        bucket_cost[0] += unit_weight(u);
+                        if (main_tree.empty()) main_tree = subtree_of(u->path);
+                    } else {
+                        rest.push_back(u);
+                    }
+                }
+                // Group remaining C++ files by directory, then assign largest groups to lightest bucket
+                // with subtree affinity so files sharing project headers stay together when balanced.
+                UnorderedMap<String, Vec<const Unit*>> by_dir;
+                for (const Unit* u : rest) {
+                    usize sl = u->path.rfind('/');
+                    String dir = sl == String::npos ? String() : u->path.substr(0, sl);
+                    by_dir[dir].push_back(u);
+                }
+                Vec<Pair<u64, Vec<const Unit*>>> groups;
+                for (auto& [d, vec] : by_dir) {
+                    u64 sz = 0;
+                    for (const Unit* u : vec) sz += unit_weight(u);
+                    groups.push_back({sz, std::move(vec)});
+                }
+                u64 total_w = 0;
+                for (const Unit* u : cxx_list) total_w += unit_weight(u);
+                sort(groups, [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first > b.first : a.second[0]->path < b.second[0]->path;
+                });
+                for (auto& [sz, vec] : groups) {
+                    String tree = subtree_of(vec[0]->path);
+                    usize best = 0;
+                    u64 best_score = ~u64{0};
+                    for (usize b = 0; b < cxx_shards; ++b) {
+                        if (b == 0 && !main_tree.empty() && tree == main_tree && (bucket_cost[0] + sz) * 3 <= total_w * 2) {
+                            best = 0;
+                            break;
+                        }
+                        if (bucket_cost[b] < best_score) best_score = bucket_cost[b], best = b;
+                    }
+                    for (const Unit* u : vec) buckets[best].push_back(u);
+                    bucket_cost[best] += sz;
+                }
+                if (buckets[0].empty()) {
+                    buckets[0] = std::move(buckets.back());
+                    buckets.pop_back();
+                }
+                for (const Unit* u : buckets[0]) parent_units.push_back(*u);
+                const char* child_threads = cxx_shards >= 3 ? "3" : "5";
+                for (usize b = 1; b < buckets.size() && ok; ++b) {
+                    if (buckets[b].empty()) continue;
+                    StringSet keep;
+                    for (const Unit* u : buckets[b]) {
+                        keep.insert(u->path);
+                        if (!u->shown.empty()) keep.insert(u->shown);
+                    }
+                    ok = spawn_shard(keep, false, child_threads, shard_idx++, popt.child_shards);
+                }
+            } else if (ok) {
+                for (const Unit& u : units)
+                    if (u.cxx) parent_units.push_back(u);
+            }
+            if (ok && !popt.child_shards.empty()) {
+                int rc = compile(popt, &parent_units, nullptr);
+                if (rc != 77) return rc;
+            } else {
+                for (auto& cs : popt.child_shards) {
+                    if (cs.pipe_fd >= 0) ::close(cs.pipe_fd);
+                    if (cs.pid > 0) {
+                        int st = 0;
+                        while (::waitpid(cs.pid, &st, 0) < 0 && errno == EINTR) {}
+                    }
+                    ::unlink(cs.obj_path.c_str());
                 }
             }
         }

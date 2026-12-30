@@ -149,6 +149,11 @@ static bool only_addressed(const Function& f, usize k) {
 }
 
 void pass_in_registers(Module& m) {
+    UnorderedSet<const Function*> pinned;
+    for (const auto& [w, _] : m.host_exports) pinned.insert(w);
+    for (const auto& r : m.host_cb_relocs) pinned.insert(r.wrapper);
+    for (const auto& [fn, _] : m.native_obj_funcs) pinned.insert(fn);
+    for (const auto& [_, fn] : m.ftlc_exports_for_obj) pinned.insert(fn);
     using Pieces = SmallVec<Function::RetPiece, 2>;
     struct Plan {
         Vec<Pieces> pieces;
@@ -158,7 +163,7 @@ void pass_in_registers(Module& m) {
     bool any = false;
     for (usize fi = 0; fi < m.funcs.size(); ++fi) {
         Function& f = *m.funcs[fi];
-        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0) continue;
+        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0 || pinned.contains(&f)) continue;
         Plan& pl = plans[fi];
         pl.pieces.resize(f.params.size());
         pl.align.resize(f.params.size(), 8);
@@ -373,9 +378,14 @@ void pass_in_registers(Module& m) {
 }
 
 void return_in_registers(Module& m, bool calls_listed) {
+    UnorderedSet<const Function*> pinned;
+    for (const auto& [w, _] : m.host_exports) pinned.insert(w);
+    for (const auto& r : m.host_cb_relocs) pinned.insert(r.wrapper);
+    for (const auto& [fn, _] : m.native_obj_funcs) pinned.insert(fn);
+    for (const auto& [_, fn] : m.ftlc_exports_for_obj) pinned.insert(fn);
     bool any = false;
     for (Function* f : m.funcs) {
-        if (f->attrs & (FnAttr::Pure | FnAttr::Const)) f->reg_ret = false;
+        if ((f->attrs & (FnAttr::Pure | FnAttr::Const)) || pinned.contains(f)) f->reg_ret = false;
         any |= f->reg_ret;
     }
     if (!any) return;

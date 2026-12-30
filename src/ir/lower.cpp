@@ -441,7 +441,11 @@ class Lowerer {
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
             if constexpr (target_os_macos) {
-                if (opts.has_dylibs) {
+                auto is_fn_vt_helper = [](const Func* cb) {
+                    StringView n = interner().name(cb->name);
+                    return n.starts_with("__ftl_cmgr_") || n.starts_with("__ftl_cinv_");
+                };
+                if (opts.has_dylibs || opts.relocatable) {
                     for (Var* g : prog.globals) {
                         if (!g || g->tls || g->id < 0 || usize(g->id) >= mod.globals.size()) continue;
                         Global& gl = mod.globals[usize(g->id)];
@@ -461,7 +465,7 @@ class Lowerer {
                                 i64 k = val - prog.first_fn_id;
                                 if (k < 0 || usize(k) >= prog.fn_by_id.size()) return;
                                 Func* cb = prog.fn_by_id[usize(k)];
-                                if (cb && cb->body && can_host_wrap(cb)) {
+                                if (cb && cb->body && (can_host_wrap(cb) || is_fn_vt_helper(cb))) {
                                     l.func_of(cb);
                                     global_cbs.push_back({g->id, off, cb});
                                 }
@@ -585,9 +589,14 @@ class Lowerer {
             auto get_wrapper = [&](Func* cb) -> Function* {
                 auto [it, fresh] = cb_wrappers.try_emplace(cb, nullptr);
                 if (fresh) {
-                    Function* w = host_wrapper(LowerShared::node_of(cb).irf, attach, cb, &mod);
-                    mod.funcs.push_back(w);
-                    it->second = w;
+                    StringView cn = interner().name(cb->name);
+                    if (cn.starts_with("__ftl_cmgr_") || cn.starts_with("__ftl_cinv_")) {
+                        it->second = LowerShared::node_of(cb).irf;
+                    } else {
+                        Function* w = host_wrapper(LowerShared::node_of(cb).irf, attach, cb, &mod);
+                        mod.funcs.push_back(w);
+                        it->second = w;
+                    }
                 }
                 return it->second;
             };
@@ -1079,7 +1088,8 @@ class Lowerer {
             }
         }
     }
-    static String cxx_mangle_func(const Func* f) {
+public:
+    static String cxx_mangle_func_impl(const Func* f) {
         u64 h1 = 14695981039346656037ull, h2 = 0x9e3779b97f4a7c15ull;
         if (f->cls) hash_type(h1, h2, f->cls);
         u32 flags = u32(f->is_ctor) | (u32(f->is_static) << 1) | (u32(f->const_method) << 2)
@@ -1097,10 +1107,12 @@ class Lowerer {
         for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h2 >> s) & 0xfu]);
         return out;
     }
+private:
+    static String cxx_mangle_func(const Func* f) { return cxx_mangle_func_impl(f); }
 
     Function* make_ir_function(Func* f) {
         Function* irf = arena().make<Function>();
-        const bool cxx_shard_fn = opts_.relocatable && (f->cls || f->ns) && !f->extern_c && !f->runtime
+        const bool cxx_shard_fn = (opts_.relocatable || opts_.has_native_objs) && (f->cls || f->ns) && !f->extern_c && !f->runtime
                                && !f->dispatcher && !f->fp_thunk && !(f->attrs & FnAttr::Internal);
         if (cxx_shard_fn) {
             irf->name = cxx_mangle_func(f);
@@ -1113,7 +1125,7 @@ class Lowerer {
         irf->ret_ty = f->ty->base->is_aggregate() ? Ty::None : abi_ty(f->ty->base);
         irf->ret_bool = f->ty->base->kind == TypeKind::Bool;
         for (Type* p : f->ty->params) irf->params.push_back(abi_ty(p));
-        if ((f->body || cxx_shard_fn) && f->ty->base->is_aggregate() && !f->ty->params.empty()
+        if (f->body && f->ty->base->is_aggregate() && !f->ty->params.empty()
             && f->ty->params[0]->kind == TypeKind::Ptr) {
             irf->reg_ret = target_is_x64 && (f->attrs & FnAttr::Naked) ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
                                                                          : reg_ret_pieces(f->ty->base, irf->ret_pieces, 16);
@@ -1121,7 +1133,7 @@ class Lowerer {
             irf->ret_align = u8(std::min<u32>(f->ty->base->align, 16));
             irf->sret_size = f->ty->base->size;
         }
-        if ((f->body || cxx_shard_fn) && !f->va && !f->dispatcher && !f->runtime)
+        if (f->body && !f->va && !f->dispatcher && !f->runtime)
             for (usize i = f->hidden; i < f->ty->params.size(); ++i) {
                 Type* p = f->ty->params[i];
                 SmallVec<Function::RetPiece, 2> ps;
@@ -3548,11 +3560,15 @@ class Lowerer {
         if (stack_low()) stack_overflow(src_ ? src_->loc : e->loc);
         switch (e->kind) {
             case ExprKind::Int: {
-                if constexpr (target_os_macos)
+                if constexpr (target_os_macos) {
                     if (opts_.has_dylibs && (!src_ || !src_->runtime)) {
                         if (Func* cb = const_func_ptr(e); cb && can_host_wrap(cb)) return host_cb_addr(cb);
                         if (Func* ef = const_ext_func_ptr(e)) return host_ext_fn_addr(ef);
+                    } else if (opts_.relocatable) {
+                        if (Func* cb = const_func_ptr(e); cb && can_host_wrap_any(cb)) return host_cb_addr(cb);
+                        if (Func* ef = const_ext_func_ptr(e)) return host_ext_fn_addr(ef);
                     }
+                }
                 Ty t = value_ty(e->ty);
                 if constexpr (target_ptr_size == 4)
                     if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
@@ -3822,7 +3838,7 @@ class Lowerer {
                 }
                 bool use_import_shim = false;
 #if defined(FTL_OS_MACOS)
-                if (host_call && !e->fn->runtime) {
+                if (host_call && !e->fn->runtime && !callee->name.starts_with("__ftl_cxx_")) {
                     Ftl::Macos::CAbiSig csig = Ftl::Macos::CAbiAst::from_func(e->fn);
                     if (csig.valid && csig.needs_shim()) {
                         callee = get_import_shim(e->fn, callee);
@@ -4111,5 +4127,7 @@ int sysv_words(Type* t, char* w) {
     }
     return n;
 }
+
+String cxx_mangle_func(const Func* f) { return Lowerer::cxx_mangle_func_impl(f); }
 
 }

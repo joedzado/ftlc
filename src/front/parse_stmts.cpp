@@ -1242,28 +1242,47 @@ Expr* Parser::flush_temps_slow(usize mark) {
         if (temps_.size() > mark) temps_.resize(mark);
         return seq;
     }
-    UnorderedSet<const Var*> local_set;
+    if (n_temps == 0) {
+        for (usize k = first; k < exc_calls_.size(); ++k) {
+            ExcCall r = exc_calls_[k];
+            if (r.fn == fn_) {
+                if (r.inner) r.call->b = comma(r.inner, r.call->b);
+                exc_calls_[k].fn = nullptr;
+            }
+        }
+        while (!exc_calls_.empty() && !exc_calls_.back().fn) exc_calls_.pop_back();
+        if (exc_calls_.empty()) exc_by_temp_.clear();
+        if (mark == 0) {
+            il_elems_.clear();
+            il_nested_.clear();
+            il_extended_.clear();
+        }
+        return seq;
+    }
+    flush_local_set_.clear();
     bool have_local_set = false;
-    SmallVec<Pair<bool, Expr*>, 32> made;
-    made.resize(n_temps);
+    auto& made = flush_made_;
+    made.assign(n_temps, {false, nullptr});
     auto exc_temp = [&](usize i) {
         auto& [built, d] = made[i - mark];
         if (!built) {
             Var* t = temps_[i];
             if (t->no_dtor == Var::stolen && fn_ && fn_->locals.size() > 16 && !have_local_set) {
-                local_set.reserve(fn_->locals.size());
-                for (const Var* lv : fn_->locals) local_set.insert(lv);
+                flush_local_set_.reserve(fn_->locals.size());
+                for (const Var* lv : fn_->locals) flush_local_set_.insert(lv);
                 have_local_set = true;
             }
-            Override owns(t->no_dtor, exc_no_dtor(t, fn_, have_local_set ? &local_set : nullptr));
+            Override owns(t->no_dtor, exc_no_dtor(t, fn_, have_local_set ? &flush_local_set_ : nullptr));
             built = true, d = temp_destroy(t);
         }
         return d;
     };
-    SmallVec<Pair<bool, Expr*>, 33> suffix_mark;
+    auto& suffix_mark = flush_suffix_;
     if (n_temps > 0) {
-        suffix_mark.resize(n_temps + 1);
+        suffix_mark.assign(n_temps + 1, {false, nullptr});
         suffix_mark[0] = {true, nullptr};
+    } else {
+        suffix_mark.clear();
     }
     auto chain_to_mark = [&](usize end) -> Expr* {
         if (end <= mark) return nullptr;
@@ -1277,26 +1296,18 @@ Expr* Parser::flush_temps_slow(usize mark) {
         }
         return acc;
     };
-    struct PreIl {
-        usize ti;
-        usize ai;
-        usize calls_from;
-        usize calls_to;
-        Var* arr;
-        i64 idx_k;
-        Expr* destroy;
-    };
-    SmallVec<PreIl, 8> active_il;
+    auto& active_il = flush_active_il_;
+    active_il.clear();
     if (!il_elems_.empty() && first < exc_calls_.size()) {
-        UnorderedMap<const Var*, usize> temp_pos;
         if (n_temps > 8) {
-            temp_pos.reserve(n_temps);
-            for (usize i = mark; i < temps_.size(); ++i) temp_pos.try_emplace(temps_[i], i);
+            flush_temp_pos_.clear();
+            flush_temp_pos_.reserve(n_temps);
+            for (usize i = mark; i < temps_.size(); ++i) flush_temp_pos_.try_emplace(temps_[i], i);
         }
         auto at = [&](const Var* v) -> usize {
             if (n_temps > 8) {
-                auto it = temp_pos.find(v);
-                return it != temp_pos.end() ? it->second : SIZE_MAX;
+                auto it = flush_temp_pos_.find(v);
+                return it != flush_temp_pos_.end() ? it->second : SIZE_MAX;
             }
             for (usize i = mark; i < temps_.size(); ++i)
                 if (temps_[i] == v) return i;
@@ -1313,7 +1324,8 @@ Expr* Parser::flush_temps_slow(usize mark) {
         }
     }
     Vec<SmallVec<u32, 4>> il_by_end;
-    SmallVec<u32, 8> il_unbounded;
+    auto& il_unbounded = flush_il_unbounded_;
+    il_unbounded.clear();
     bool use_il_buckets = active_il.size() > 8 && n_temps > 0;
     if (use_il_buckets) {
         il_by_end.resize(n_temps + 1);

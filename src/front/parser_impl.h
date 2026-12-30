@@ -3655,6 +3655,28 @@ class Parser : TokenCursor, ParseState, SoftState {
     Vec<Type*> callables_;
     usize built_callables_ = 0;
     Func* callable_mgr_ = nullptr;
+    struct CallableInv {
+        Type* cls;
+        Type* fty;
+        Func* fn;
+        bool built = false;
+    };
+    UnorderedMap<StructDef*, Func*> callable_mgrs_;
+    Vec<Pair<Type*, Func*>> callable_mgr_list_;
+    usize built_callable_mgrs_ = 0;
+    UnorderedMap<String, Var*> callable_vtables_;
+    UnorderedMap<String, Var*> callable_fn_slots_;
+    Vec<CallableInv> callable_invs_;
+    struct CallableFnThunk {
+        Func* target;
+        Type* fty;
+        Func* fn;
+        bool built = false;
+    };
+    Vec<CallableFnThunk> callable_fn_thunks_;
+    bool callable_fits_raw(Type* fty, bool with_slot, int* ints_out = nullptr) const;
+    Var* callable_vtable(Type* cls, Type* fty, SrcLoc loc);
+    Var* callable_fn_slot(Func* target, Type* fty, SrcLoc loc);
     bool copyable_class(Type* t);
     bool inline_callable(Type* cls) {
         auto [it, fresh] = inline_callables_.try_emplace(cls->sd, false);
@@ -3813,6 +3835,21 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     Vec<IlElem> il_elems_;
     Vec<Var*> il_extended_;
+    struct PreIl {
+        usize ti;
+        usize ai;
+        usize calls_from;
+        usize calls_to;
+        Var* arr;
+        i64 idx_k;
+        Expr* destroy;
+    };
+    UnorderedSet<const Var*> flush_local_set_;
+    UnorderedMap<const Var*, usize> flush_temp_pos_;
+    Vec<Pair<bool, Expr*>> flush_made_;
+    Vec<Pair<bool, Expr*>> flush_suffix_;
+    Vec<PreIl> flush_active_il_;
+    Vec<u32> flush_il_unbounded_;
     Expr* temp_destroy(Var* t);
     Expr* if_flag(Var* flag, Expr* d, SrcLoc loc);
     Vec<u32> break_depth_, cont_depth_;
@@ -6203,7 +6240,14 @@ class Parser : TokenCursor, ParseState, SoftState {
     Stmt* decl_stmt(Var* v, SrcLoc loc) { Stmt* s = mk_stmt(StmtKind::Decl, loc); s->var = v; return s; }
     void temp_dtor(Var* t);
     Expr* flush_temps(usize mark) {
-        if (temps_.size() <= mark && mark && !(fn_ && fn_->exc_first)) return nullptr;
+        if (temps_.size() <= mark && !(fn_ && fn_->exc_first)) {
+            if (mark == 0 && (!il_elems_.empty() || !il_nested_.empty() || !il_extended_.empty())) {
+                il_elems_.clear();
+                il_nested_.clear();
+                il_extended_.clear();
+            }
+            return nullptr;
+        }
         return flush_temps_slow(mark);
     }
     Expr* flush_temps_slow(usize mark);

@@ -22,8 +22,11 @@ struct ParseSetup {
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
     bool shared_lib = false;
-    int extra_rt_pipe_fd = -1;
+    bool cross_shard = false;
+    Vec<Pair<int, String>> extra_rt_pipes;
     Vec<String> extra_rt_syms;
+    StringSet shard_defined_syms;
+    StringSet shard_undef_syms;
 };
 extern ParseSetup parse_setup;
 

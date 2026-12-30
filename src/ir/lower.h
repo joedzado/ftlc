@@ -24,6 +24,7 @@ struct LowerOptions {
     bool link = false;
     bool has_dylibs = false;
     bool relocatable = false;
+    bool has_native_objs = false;
     const Vec<String>* units = nullptr;
     UnorderedSet<const Func*>* reached = nullptr;
     Vec<UndefinedUse>* undefined = nullptr;
@@ -36,6 +37,7 @@ struct LowerOptions {
 [[nodiscard]] int sysv_words(Type* t, char* w);
 
 [[nodiscard]] Module lower(Program& prog, const LowerOptions& opts);
+String cxx_mangle_func(const Func* f);
 Function* host_wrapper(Function* f, Function* attach = nullptr, const Func* ast_fn = nullptr, Module* mod = nullptr);
 
 }

@@ -167,14 +167,23 @@ Program Parser::run() {
         if (!ls.var->referenced) ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
     for (auto [g, c] : constinit_later_)
         if (g->referenced) constinit_dynamic(g, c, g->loc);
-    if (parse_setup.extra_rt_pipe_fd >= 0 || !parse_setup.extra_rt_syms.empty()) {
+    if (!parse_setup.extra_rt_pipes.empty() || !parse_setup.extra_rt_syms.empty()) {
         UnorderedSet<u32> want_f, want_v;
-        if (parse_setup.extra_rt_pipe_fd >= 0) {
+        for (const auto& [fd, sym_path] : parse_setup.extra_rt_pipes) {
+            if (fd < 0) continue;
             String buf;
             char tmp[4096];
-            for (isize n; (n = ::read(parse_setup.extra_rt_pipe_fd, tmp, sizeof tmp)) > 0;) buf.append(tmp, usize(n));
-            ::close(parse_setup.extra_rt_pipe_fd);
-            parse_setup.extra_rt_pipe_fd = -1;
+            for (isize n; (n = ::read(fd, tmp, sizeof tmp)) > 0;) buf.append(tmp, usize(n));
+            ::close(fd);
+            if (!sym_path.empty()) {
+                int sfd = ::open(sym_path.c_str(), O_RDONLY);
+                if (sfd >= 0) {
+                    buf.clear();
+                    for (isize n; (n = ::read(sfd, tmp, sizeof tmp)) > 0;) buf.append(tmp, usize(n));
+                    ::close(sfd);
+                }
+                ::unlink(sym_path.c_str());
+            }
             usize p = 0;
             while (p < buf.size()) {
                 usize nl = buf.find('\n', p);
@@ -184,14 +193,35 @@ Program Parser::run() {
                 if (ln.size() < 2) continue;
                 char kind = ln[0];
                 StringView name = ln.substr(1);
-                if (name == "__ftl_errno_loc" || name.starts_with("__darwin_")) continue;
+                if (kind == 'E') {
+                    if (!name.empty()) parse_setup.shard_defined_syms.insert(String(name));
+                    continue;
+                }
+                if (kind == 'U') {
+                    if (!name.empty()) parse_setup.shard_undef_syms.insert(String(name));
+                    continue;
+                }
+                if (!name.empty()) parse_setup.shard_undef_syms.insert(String(name));
+                if (name == "__ftl_errno_loc" || name.starts_with("__darwin_")
+                    || name.starts_with("__ftl_tls_alloc_") || name.starts_with("__ftl_cxx_"))
+                    continue;
+                if (name.starts_with("__ftl_tls_loc_")) {
+                    u32 sym = interner().intern(name.substr(14));
+                    demand_records(sym);
+                    if (decl_open_ && pending(sym)) declare_pending(sym, 2);
+                    want_v.insert(sym);
+                    continue;
+                }
                 u32 sym = interner().intern(name);
-                demand_records(sym);
+                if (name != "remove" && name != "rename" && name != "symlink" && name != "status" && name != "exists"
+                    && name != "floor" && name != "ceil" && name != "round" && name != "abs")
+                    demand_records(sym);
                 if (decl_open_ && pending(sym)) declare_pending(sym, 2);
                 if (kind == 'F') want_f.insert(sym);
                 else if (kind == 'V') want_v.insert(sym);
             }
         }
+        parse_setup.extra_rt_pipes.clear();
         for (const String& name : parse_setup.extra_rt_syms) {
             if (name == "__ftl_errno_loc" || name.starts_with("__darwin_")
                 || name.starts_with("__ftl_cxx_") || name.starts_with("__ftl_var_"))
