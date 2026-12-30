@@ -10421,6 +10421,7 @@ void Parser::parse_lazy_body(Func* f) {
 bool Parser::is_parallel_wave_eligible(const Func* f) const {
     if (!f || f->body || !f->lazy || !f->ty || f->ty->kind != TypeKind::Func) return false;
     if (f->constexpr_kind != 0 || f->is_virtual || f->is_ctor || f->method == S_dtor || f->friend_of()) return false;
+    if (f->ty->variadic || (f->attrs & FnAttr::Naked) || f->runtime || contracts_of(const_cast<Func*>(f))) return false;
     if (f->ty->base == auto_ret_ || f->ty->base == auto_ref_ret_ || f->ty->base == decltype_auto_ret_) return false;
     Type* ret = f->ty->base;
     if (ret->is_struct() || ret->kind == TypeKind::Ref || ret->kind == TypeKind::Array) return false;
@@ -10548,6 +10549,9 @@ void Parser::try_parse_wave_worker(Func* f, LazyWaveSlot& slot) const {
 
 void Parser::drain_lazy() {
     Vec<Func*> wave;
+    Vec<LazyWaveSlot> slots;
+    Vec<u32> eligible_idx;
+    const bool allow_par = !std::getenv("FTLC_NO_PAR_LAZY") && Ftl::jobs() > 1;
     do {
         while (!lazy_queue_.empty()) {
             wave.clear();
@@ -10557,8 +10561,39 @@ void Parser::drain_lazy() {
                 lazy_queue_.pop_back();
             }
             materialize_lazy_batch(wave);
-            for (Func* f : wave)
-                if (!f->body) parse_lazy(f);
+            slots.clear();
+            slots.resize(wave.size());
+            eligible_idx.clear();
+            for (u32 i = 0; i < wave.size(); ++i) {
+                if (is_parallel_wave_eligible(wave[i])) {
+                    slots[i].eligible = true;
+                    eligible_idx.push_back(i);
+                }
+            }
+            if (allow_par && eligible_idx.size() >= 8) {
+                Ftl::parallel_for(Ftl::iota_order(eligible_idx.size()), u64(eligible_idx.size()) * 4000, [&](u32 k) {
+                    u32 wi = eligible_idx[k];
+                    try_parse_wave_worker(wave[wi], slots[wi]);
+                });
+            } else {
+                for (u32 wi : eligible_idx) try_parse_wave_worker(wave[wi], slots[wi]);
+            }
+            for (usize i = 0; i < wave.size(); ++i) {
+                Func* f = wave[i];
+                if (f->body) continue;
+                LazyWaveSlot& slot = slots[i];
+                if (slot.eligible && !slot.bailed && slot.body) {
+                    if (!f->def_loc.line) f->def_loc = toks_[f->lazy->pos].loc();
+                    f->params = f->lazy->params;
+                    f->locals.clear();
+                    for (Var* p : f->params) f->locals.push_back(p);
+                    f->body = slot.body;
+                    f->lazy = nullptr;
+                    for (Func* callee : slot.used_callees) use(callee);
+                } else {
+                    parse_lazy(f);
+                }
+            }
         }
         finish_polymorphism();
         if (big_zero_fill_ && !prog_.memset) prog_.memset = rt("memset");
