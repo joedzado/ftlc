@@ -2607,9 +2607,11 @@ bool pull_units(const Vec<Unit>& units, IncludePlan& plan, Vec<u8>& main_lines) 
         unit_search.push_back(u32(s));
         if (s == plan.searches.size()) plan.searches.push_back(std::move(search)), plan.search_cxx.push_back(u.cxx);
         String forced = take_forced_includes(own[k]);
-        IncludeFiles inc{u.include_dirs, u.quote_count};
-        resolve_forced(forced, inc, u.cxx);
-        own[k] += forced;
+        if (!forced.empty()) {
+            IncludeFiles inc{u.include_dirs, u.quote_count};
+            resolve_forced(forced, inc, u.cxx);
+            own[k] += forced;
+        }
         String target = isa_predefs(pragma_target_isa(u.src, u.isa, u.scan.pragmas));
         auto t = std::ranges::find(targets, target);
         if (t == targets.end()) targets.push_back(std::move(target)), t = targets.end() - 1;

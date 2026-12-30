@@ -1318,7 +1318,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         u64 bytes = 0;
         for (usize i = f; i < end; ++i)
             if (!marks[i].done) bytes += file_text(i).size();
-        const bool threads = bytes >= usize{1} << 20 && Ftl::jobs() > 1;
+        const bool threads = bytes >= usize{128} << 10 && Ftl::jobs() > 1;
         for (; f < end; ++f) {
             if (exchange(marks[f].done, true)) continue;
             StringView t = file_text(f);
@@ -1371,7 +1371,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         usize lines = 0;
         for (u32 i = f; i < end; ++i)
             for (const Mark& m : marks[i].list) lines += m.kind == MarkInclude;
-        if (lines * files->dirs.size() < 512) return;
+        if (lines * files->dirs.size() < 64) return;
         Vec<IncludeFiles::Probe> probes;
         Vec<u32> chains;
         for (u32 i = f; i < end; ++i) {
@@ -1420,7 +1420,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         };
         for (u32 k = 0; k < n; ++k)
             if (pending[k].size >= large) load(k);
-        if (small.size() >= 8 && work >= 2000000) Ftl::parallel_for(small, work, load);
+        if (small.size() >= 4 && work >= 200000) Ftl::parallel_for(small, work, load);
         else
             for (u32 k : small) load(k);
         for (usize k = 0; k < seen.size(); ++k)

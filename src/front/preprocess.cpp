@@ -4873,16 +4873,19 @@ struct Preprocessor {
         }
         static const u32 sym_support = static_name("__ftl_support");
         bool support = false;
+        const u32 delta = base - from;
+        Token* p = const_cast<Token*>(s.p);
         for (usize k = 0; k < s.n; ++k) {
-            Token& t = const_cast<Token&>(s.p[k]);
-            t.line += base - from;
-            if (t.kind == Tok::Ident && t.sym == sym_support) support = !support;
-            if (t.kind == Tok::StrLit) {
+            Token& t = p[k];
+            t.line += delta;
+            if (t.kind == Tok::StrLit) [[unlikely]] {
                 String text = lx.strings[t.str];
                 SrcLoc at = support && share ? SrcLoc{~0u, t.str} : t.loc();
                 t.str = u32(lx.strings.size());
                 lx.strings.push_back(std::move(text));
                 copied_strings.push_back({t.str, at});
+            } else if (t.kind == Tok::Ident && t.sym == sym_support) [[unlikely]] {
+                support = !support;
             }
         }
         Vec<LineMapEntry>& map = program_files->map;
