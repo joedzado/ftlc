@@ -5681,7 +5681,56 @@ int compile_main(Options& opt) {
                         pfd_w[k] = pfd[1];
                         cobjs[k] = tmp_root + "/ftlc-shard-" + pid_str + "-" + std::to_string(shard_idx + k) + ".o";
                     }
-                    if (ok) {
+                    if (ok && cxx_shards >= 6 && !std::getenv("FTLC_NO_FORK_SHARDS")) {
+                        const bool has_env_jobs = std::getenv("FTLC_JOBS") != nullptr;
+                        ::fflush(nullptr);
+                        for (usize k = 0; k < nb && ok; ++k) {
+                            pid_t pid = ::fork();
+                            if (pid == 0) {
+                                for (const auto& cs : popt.child_shards)
+                                    if (cs.pipe_fd >= 0) ::close(cs.pipe_fd);
+                                for (usize j = 0; j < nb; ++j) {
+                                    if (pfd_r[j] >= 0) ::close(pfd_r[j]);
+                                    if (j != k && pfd_w[j] >= 0) ::close(pfd_w[j]);
+                                }
+                                if (!has_env_jobs) Ftl::set_jobs(per_shard);
+                                Options copt = opt;
+                                copt.emit_macho_obj = true;
+                                copt.shared_lib = true;
+                                copt.rt_pipe_fd = pfd_w[k];
+                                copt.hdr_image_path = shared_hdr_img;
+                                copt.output = cobjs[k];
+                                copt.output_set = true;
+                                copt.time_phases = false;
+                                copt.time_json = false;
+                                copt.child_shards.clear();
+                                copt.native_obj_inputs.clear();
+                                copt.link = {};
+                                Vec<Unit> cunits;
+                                cunits.reserve(buckets[active_b[k]].size());
+                                for (const Unit* u : buckets[active_b[k]]) cunits.push_back(*u);
+                                copt.inputs.clear();
+                                for (const Unit& u : cunits) copt.inputs.push_back(u.path.c_str());
+                                int crc = compile(copt, &cunits, nullptr);
+                                ::_exit(crc);
+                            } else if (pid > 0) {
+                                pids[k] = pid;
+                                spawned[k] = 1;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        for (usize k = 0; k < nb; ++k) {
+                            if (pfd_w[k] >= 0) ::close(pfd_w[k]);
+                            if (spawned[k]) {
+                                popt.child_shards.push_back({pids[k], pfd_r[k], cobjs[k], true});
+                            } else {
+                                if (pfd_r[k] >= 0) ::close(pfd_r[k]);
+                                ok = false;
+                            }
+                        }
+                        shard_idx += nb;
+                    } else if (ok) {
                         Vec<char*> cenv;
                         String thr_kv, jobs_kv;
                         char* const* envp = environ;
