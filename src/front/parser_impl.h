@@ -1349,8 +1349,36 @@ class Parser : TokenCursor, ParseState, SoftState {
     template <class Args> void bind_params(const ThinVec<TParamDef>& ps, const Args& args) {
         for (usize i = 0; i < ps.size() && i < args.size(); ++i) bind_template_param(ps[i].sym, arg_at(args, i));
     }
+    struct LambdaCtx;
+    struct BodyState {
+        ParseState ps{};
+        SoftState ss{};
+        Type* friend_class = nullptr;
+        int body_soft = -1;
+        u32 not_noexcept = 0;
+        Vec<LambdaCtx*> lambdas{};
+    };
     void drain_lazy();
     void materialize_lazy_batch(const Vec<Func*>& wave);
+    BodyState save_body_state() {
+        BodyState b;
+        b.ps = static_cast<const ParseState&>(*this);
+        b.ss = static_cast<const SoftState&>(*this);
+        b.friend_class = friend_class_;
+        b.body_soft = body_soft_;
+        b.not_noexcept = not_noexcept_;
+        b.lambdas = std::move(lambdas_);
+        lambdas_.clear();
+        return b;
+    }
+    void restore_body_state(BodyState& b) {
+        static_cast<ParseState&>(*this) = b.ps;
+        static_cast<SoftState&>(*this) = b.ss;
+        friend_class_ = b.friend_class;
+        body_soft_ = b.body_soft;
+        not_noexcept_ = b.not_noexcept;
+        lambdas_ = std::move(b.lambdas);
+    }
     void attach_late_template_definition(Func* f, bool same_params = false);
     bool same_requires_tokens(usize a, usize b, const TemplateDef* ta, const TemplateDef* tb);
     void head_tokens(const TemplateDef* td, u32 name, Vec<const Token*>& out, Vec<const Token*>& ret);

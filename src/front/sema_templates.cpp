@@ -10384,6 +10384,7 @@ void Parser::parse_lazy_body(Func* f) {
         for (Type* p : f->ty->params) complete_grown(p);
     }
     SavedState s = save();
+    BodyState bs = save_body_state();
     bool saved_cxx = prog_.cxx;
     if (unit_langs_) set_lang(lang_at(f->lazy->pos));
     usize saved_user_pos = user_pos_;
@@ -10392,8 +10393,6 @@ void Parser::parse_lazy_body(Func* f) {
     rename_pos_ = SIZE_MAX;
     no_gt_ = false;
     decl_types_lazy_ = in_type_arg_ = false;
-    Vec<LambdaCtx*> sv_lambdas = std::move(lambdas_);
-    lambdas_.clear();
     live_floor_ = exc_boundary_ = live_.size();
     push_floor_scope();
     cur_ns_ = f->ns;
@@ -10403,7 +10402,6 @@ void Parser::parse_lazy_body(Func* f) {
     pos_ = f->lazy->pos;
     Vec<Var*> params = f->lazy->params.vec();
     usize n_queue = lazy_queue_.size();
-    int sv_body_soft = body_soft_;
     body_soft_ = soft_depth;
     if (f->cls) method_body(f, params, f->cls);
     else if (f->friend_of()) {
@@ -10413,9 +10411,8 @@ void Parser::parse_lazy_body(Func* f) {
         friend_class_ = nullptr;
     } else function_body(f, params);
     for (usize i = n_queue; i < lazy_queue_.size(); ++i) lazy_queue_[i]->body_use = true;
-    body_soft_ = sv_body_soft;
     pop_scope();
-    lambdas_ = std::move(sv_lambdas);
+    restore_body_state(bs);
     restore(s);
     user_pos_ = saved_user_pos;
     if (unit_langs_) set_lang(saved_cxx);
