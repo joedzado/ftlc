@@ -1177,7 +1177,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         mark_allocators();
         if (!m.optimize_size) fold_unwritten_globals(m);
     }
-    if (level >= 2) propagate_constant_arguments(m);
+    if (level >= 2 && !m.optimize_size) propagate_constant_arguments(m);
     for (const auto& [f, _] : m.host_exports) f->arg_pieces.clear(), f->reg_ret = false;
     for (const auto& [_, f] : m.ftlc_exports_for_obj) f->arg_pieces.clear(), f->reg_ret = false;
     pass_in_registers(m);

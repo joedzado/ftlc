@@ -1508,6 +1508,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             return nullptr;
         };
         Inst* rot8_mask = nullptr;
+        if (f_.wide_insts == 0 || (f_.wide_insts & IR::wide_vector))
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead) continue;

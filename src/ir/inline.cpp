@@ -1973,7 +1973,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     for (const Vec<u32>& c : callee_ids)
         for (u32 g : c) ++call_sites[g];
     Vec<u32> local_sites(n + 1, 0);
-    for (usize k = 0; k < n && !vector_only; ++k)
+    for (usize k = 0; k < n && !vector_only && !m.optimize_size; ++k)
         if (size_of[k] <= inline_limit && any_of(callee_ids[k], [&](u32 g) { return param_mem[g] != 0; }))
             for (const Inst* i : insts_of(*all[k]))
                 if (u32 g = i->op == Op::Call ? u32(id(i->callee)) : n; g < n && param_mem[g]
@@ -2051,7 +2051,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     };
     auto process = [&](usize s, TaskQueue& helpers) {
         const Vec<Function*>& scc = sccs[s];
-        if (!vector_only)
+        if (!vector_only && !m.optimize_size)
             for (Function* f : scc) compute_float_leaf(f);
         UnorderedMap<const Function*, u32> member_pos;
         Vec<u32> member_size;
