@@ -481,6 +481,33 @@ class FullUnroller {
     bool in_nest_;
     i64 local_cap_;
     i64 nested_cap_;
+    Vec<u32> const_gen_;
+    Vec<u32> copies_gen_;
+    Vec<usize> copies_val_;
+    Vec<u32> kept_gen_;
+    Vec<usize> kept_val_;
+    u32 gen_ = 0;
+    ValueMap vmap_;
+    Vec<Block*> bmap_;
+    bool ext_uses_built_ = false;
+    Vec<Vec<Pair<Inst*, u32>>> ext_uses_;
+
+    void ensure_ext_uses() {
+        if (ext_uses_built_) return;
+        ext_uses_built_ = true;
+        ext_uses_.assign(usize(f_.next_id), {});
+        Block* entry = f_.blocks.empty() ? nullptr : f_.blocks[0];
+        for (Block* y : f_.blocks) {
+            if (y->rpo < 0) continue;
+            for (Inst* i : y->insts) {
+                for (usize k = 0; k < i->ops.size(); ++k) {
+                    Inst* o = i->ops[k];
+                    if (o && o->block && o->block != y && o->block != entry && usize(o->id) < ext_uses_.size())
+                        ext_uses_[usize(o->id)].push_back({i, u32(k)});
+                }
+            }
+        }
+    }
 
     static constexpr i64 max_trip = 16;
     static constexpr i64 max_budget_trip = 32;
@@ -1138,14 +1165,35 @@ class FullUnroller {
                         return 0;
         }
         sort(body, [](Block* a, Block* b) { return a->rpo < b->rpo; });
-        InstMap<u8> const_per_copy(f_);
-        const_per_copy[iv] = !c.walk;
+        const u32 g = ++gen_;
+        if (const_gen_.size() < usize(f_.next_id)) const_gen_.resize(usize(f_.next_id), 0);
+        auto is_const_copy = [&](const Inst* inst) -> bool {
+            usize id = usize(inst->id);
+            return id < const_gen_.size() && const_gen_[id] == g;
+        };
+        auto set_const_copy = [&](const Inst* inst, bool val) {
+            usize id = usize(inst->id);
+            if (id >= const_gen_.size()) const_gen_.resize(id + 1, 0);
+            const_gen_[id] = val ? g : 0;
+        };
+        set_const_copy(iv, !c.walk);
         for (Inst* p : h->phis()) {
             Inst* nx = p->ops[back_idx];
             if (p->ops[pre_idx]->is_const() && nx->op == Op::Add && nx->ops[0] == p && nx->ops[1]->is_const())
-                const_per_copy[p] = 1;
+                set_const_copy(p, true);
         }
-        BlockMap<usize> copies(f_.blocks.size() + 1, usize(trip));
+        usize nb = f_.blocks.size() + 1;
+        if (copies_gen_.size() < nb) copies_gen_.resize(nb, 0), copies_val_.resize(nb, 0);
+        auto get_copies = [&](const Block* b) -> usize {
+            usize id = usize(b->id);
+            return id < copies_gen_.size() && copies_gen_[id] == g ? copies_val_[id] : usize(trip);
+        };
+        auto set_copies = [&](const Block* b, usize v) {
+            usize id = usize(b->id);
+            if (id >= copies_gen_.size()) copies_gen_.resize(id + 1, 0), copies_val_.resize(id + 1, 0);
+            copies_gen_[id] = g;
+            copies_val_[id] = v;
+        };
         struct Inner {
             Vec<Block*> body;
             i64 max_trip;
@@ -1185,13 +1233,23 @@ class FullUnroller {
                     return 0;
                 }
                 if (kept_inner || !trips) return 0;
-                for (Block* y : c2.body) copies[y] = total;
-                const_per_copy[c2.iv] = 1;
+                for (Block* y : c2.body) set_copies(y, total);
+                set_const_copy(c2.iv, true);
                 inner.push_back({std::move(c2.body), longest});
             }
         usize n = 0, raw = 0, sroa = 0;
         bool calls = false, weights = false;
-        BlockMap<usize> kept(f_.blocks.size() + 1);
+        if (kept_gen_.size() < nb) kept_gen_.resize(nb, 0), kept_val_.resize(nb, 0);
+        auto get_kept = [&](const Block* b) -> usize {
+            usize id = usize(b->id);
+            return id < kept_gen_.size() && kept_gen_[id] == g ? kept_val_[id] : 0;
+        };
+        auto inc_kept = [&](const Block* b) {
+            usize id = usize(b->id);
+            if (id >= kept_gen_.size()) kept_gen_.resize(id + 1, 0), kept_val_.resize(id + 1, 0);
+            if (kept_gen_[id] != g) kept_gen_[id] = g, kept_val_[id] = 0;
+            ++kept_val_[id];
+        };
         auto folding_op = [](Op op) {
             return (op >= Op::Add && op <= Op::Uge) || op == Op::SExt || op == Op::ZExt || op == Op::Trunc
                 || op == Op::SExt8 || op == Op::ZExt8 || op == Op::SExt16 || op == Op::ZExt16 || op == Op::Select
@@ -1205,7 +1263,7 @@ class FullUnroller {
                     down |= c.down && (o == iv || o == iv->ops[back_idx]) && i != iv && i != iv->ops[back_idx]
                         && i != latch->terminator()->ops[0];
         auto local_at = [&](const Inst* a) {
-            while (a->op == Op::Add && (a->ops[1]->is_const() || const_per_copy[a->ops[1]])) a = a->ops[0];
+            while (a->op == Op::Add && (a->ops[1]->is_const() || is_const_copy(a->ops[1]))) a = a->ops[0];
             return a->op == Op::Alloca && a->imm <= 64;
         };
         for (Block* x : body)
@@ -1214,23 +1272,24 @@ class FullUnroller {
                 if ((c.side_exits || down) && (i->op == Op::Call || i->op == Op::Syscall)
                     && x->terminator()->op != Op::Unreachable)
                     return 0;
-                raw += copies[x];
+                usize cx = get_copies(x);
+                raw += cx;
                 calls |= i->op == Op::Call;
                 bool fold = folding_op(i->op);
                 for (usize k = 0; fold && k < i->ops.size(); ++k)
-                    fold = i->ops[k]->is_const() || i->ops[k]->op == Op::FConst || const_per_copy[i->ops[k]];
-                const_per_copy[i] = fold;
+                    fold = i->ops[k]->is_const() || i->ops[k]->op == Op::FConst || is_const_copy(i->ops[k]);
+                set_const_copy(i, fold);
                 weights |= !fold && ((i->op >= Op::Mul && i->op <= Op::Shr) || i->op == Op::FMul)
-                    && (const_per_copy[i->ops[0]] || const_per_copy[i->ops[1]]);
-                if ((i->op == Op::Load || i->op == Op::Store) && local_at(i->ops[0])) sroa += copies[x];
-                else if (!fold && i->op != Op::FRound32) ++kept[x], n += copies[x];
+                    && (is_const_copy(i->ops[0]) || is_const_copy(i->ops[1]));
+                if ((i->op == Op::Load || i->op == Op::Store) && local_at(i->ops[0])) sroa += cx;
+                else if (!fold && i->op != Op::FRound32) inc_kept(x), n += cx;
             }
         usize limit = !inner.empty() ? max_nest_insts : in_nest_ ? max_inner_insts : 0;
         bool shifts = false;
         for (Block* x : body)
             for (Inst* i : x->insts)
                 shifts |= (i->op == Op::Shr || i->op == Op::Sar || i->op == Op::Shl) && !i->ops[1]->is_const()
-                    && const_per_copy[i->ops[1]];
+                    && is_const_copy(i->ops[1]);
         if (shifts && inner.empty() && !in_nest_ && n * n >= max_kept_insts * raw) limit = max_shift_insts;
         if (kept_inner && (!shifts || !inner.empty())) return 0;
         if (c.side_exits && !c.by_size) limit = max_side_exit_insts;
@@ -1243,14 +1302,15 @@ class FullUnroller {
         if (over || raw > max(limit, max_raw_insts)) return 0;
         for (const Inner& l : inner) {
             usize size = 0;
-            for (Block* y : l.body) size += kept[y];
+            for (Block* y : l.body) size += get_kept(y);
             if (size * usize(l.max_trip) > max_inner_insts) return 0;
         }
         SideExits sx;
         if (c.side_exits && !sx.analyze(f_, c)) return 0;
+        if (!c.side_exits) ensure_ext_uses();
         Block* pre = c.pre->succs.size() == 1 ? c.pre : dedicated_preheader(f_, h, c.pre);
-        ValueMap vmap(usize(f_.next_id));
-        auto get = [&](Inst* v) { return vmap.get(v); };
+        if (vmap_.m.size() < usize(f_.next_id)) vmap_.m.resize(usize(f_.next_id), nullptr);
+        auto get = [&](Inst* v) { return vmap_.get(v); };
         Block* prev_latch = nullptr;
         Vec<Inst*> carried;
         Vec<Inst*> hphis(h->insts.begin(), h->insts.begin() + (h->count_leading(Op::Phi)));
@@ -1271,31 +1331,34 @@ class FullUnroller {
             entry_of_copy0->preds = {pre};
         }
         for (i64 u = 0; u < trip; ++u) {
-            BlockMap<Block*> bmap(f_.blocks.size() + 1);
-            for (usize k = 0; k < hphis.size(); ++k) vmap.set(hphis[k], carried[k]);
+            BlockMap<Block*> side_bmap;
+            if (c.side_exits) side_bmap.assign(f_.blocks.size() + 1, nullptr);
+            else if (bmap_.size() < f_.blocks.size() + 1) bmap_.resize(f_.blocks.size() + 1, nullptr);
+            Vec<Block*>& bmap = c.side_exits ? side_bmap : bmap_;
+            for (usize k = 0; k < hphis.size(); ++k) vmap_.set(hphis[k], carried[k]);
             Block* join = skip ? joins[u] : nullptr;
             if (skip) {
                 if (u > 0) join->preds.push_back(prev_latch);
                 for (usize k = 0; k < hphis.size(); ++k) {
                     if (hphis[k] == iv) {
-                        vmap.set(iv, IRBuilder(f_).entry_const(iv->ty, top - u));
+                        vmap_.set(iv, IRBuilder(f_).entry_const(iv->ty, top - u));
                     } else if (u > 0) {
                         Inst* phi = f_.new_inst(Op::Phi, hphis[k]->ty);
                         for (Block* p : join->preds)
                             phi->ops.push_back(p == prev_latch ? carried[k] : hphis[k]->ops[pre_idx]);
                         join->append(phi);
-                        vmap.set(hphis[k], phi);
+                        vmap_.set(hphis[k], phi);
                     }
                 }
             }
-            clone_region(f_, body, bmap, vmap, h);
+            clone_region(f_, body, bmap, vmap_, h);
             if (f_.profiled)
                 for (Block* x : body)
-                    if (x->count) bmap[x]->count = max<u64>(x->count / u64(trip), 1);
+                    if (x->count) bmap[x->id]->count = max<u64>(x->count / u64(trip), 1);
             for (Block* x : body)
                 for (usize k = 0; k < x->succs.size(); ++k)
-                    if (x->succs[k] == h) bmap[x]->succs.set(k, nullptr);
-            Block* nh = bmap[h];
+                    if (x->succs[k] == h) bmap[x->id]->succs.set(k, nullptr);
+            Block* nh = bmap[h->id];
             nh->preds = {skip ? join : u == 0 ? pre : prev_latch};
             if (skip) IRBuilder(f_, join).end(nullptr, nh);
             Block* to = skip ? join : nh;
@@ -1307,10 +1370,12 @@ class FullUnroller {
                 prev_latch->succs = {to};
             }
             for (usize k = 0; k < hphis.size(); ++k) carried[k] = get(hphis[k]->ops[back_idx]);
-            prev_latch = bmap[latch];
+            prev_latch = bmap[latch->id];
             if (c.side_exits) {
                 for (Inst* w : sx.wanted) sx.vals.push_back(get(w));
-                bmaps.push_back(std::move(bmap));
+                bmaps.push_back(std::move(side_bmap));
+            } else {
+                for (Block* x : body) bmap_[x->id] = nullptr;
             }
         }
         if (c.head_test) {
@@ -1328,22 +1393,21 @@ class FullUnroller {
             sx.rewrite(f_, c, bmaps);
         } else {
             exit->preds.replace(latch, prev_latch);
-            InstMap<u8> in_body(f_);
             for (Block* x : body)
-                for (Inst* i : x->insts) in_body[i] = 1;
-            for (Block* y : f_.blocks) {
-                if (y->rpo < 0
-                    || (y->id < i32(in.size()) && in[y->id] && contains(body, y)))
-                    continue;
-                for (Inst* i : y->insts) {
-                    if (y->rpo < h->rpo && i->op != Op::Phi) break;
-                    for (Inst* const& o : i->ops)
-                        if (in_body.has(o) && in_body[o])
-                            set_operand(i, usize(&o - i->ops.data()), get(o));
+                for (Inst* def : x->insts) {
+                    usize did = usize(def->id);
+                    if (did >= ext_uses_.size() || ext_uses_[did].empty()) continue;
+                    Inst* repl = get(def);
+                    for (auto [u, idx] : ext_uses_[did]) {
+                        Block* y = u->block;
+                        if (!y || y->rpo < 0 || (y->id < i32(in.size()) && in[y->id])) continue;
+                        if (idx < u->ops.size() && u->ops[idx] == def) set_operand(u, idx, repl);
+                    }
                 }
-            }
         }
         for (Block* x : body) {
+            for (Inst* i : x->insts)
+                if (usize(i->id) < vmap_.m.size()) vmap_.m[usize(i->id)] = nullptr;
             x->preds.clear();
             x->succs.clear();
             x->truncate(0);
