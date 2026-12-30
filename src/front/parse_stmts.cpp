@@ -1233,6 +1233,15 @@ Expr* Parser::flush_temps_slow(usize mark) {
     exc_calls_.resize(n_calls);
     if (fn_) fn_->exc_first = 0;
     const usize n_temps = temps_.size() > mark ? temps_.size() - mark : 0;
+    if (first >= exc_calls_.size()) {
+        if (mark == 0) {
+            il_elems_.clear();
+            il_nested_.clear();
+            il_extended_.clear();
+        }
+        if (temps_.size() > mark) temps_.resize(mark);
+        return seq;
+    }
     UnorderedSet<const Var*> local_set;
     bool have_local_set = false;
     Vec<Pair<bool, Expr*>> made(n_temps);
@@ -1250,19 +1259,20 @@ Expr* Parser::flush_temps_slow(usize mark) {
         }
         return d;
     };
-    Vec<Pair<bool, Expr*>> suffix_zero;
-    if (mark == 0 && first < exc_calls_.size() && n_temps > 0) {
-        suffix_zero.resize(n_temps + 1);
-        suffix_zero[0] = {true, nullptr};
+    Vec<Pair<bool, Expr*>> suffix_mark;
+    if (n_temps > 0) {
+        suffix_mark.resize(n_temps + 1);
+        suffix_mark[0] = {true, nullptr};
     }
-    auto chain_to_zero = [&](usize end) -> Expr* {
-        if (end == 0) return nullptr;
-        usize cur = end;
-        while (!suffix_zero[cur].first) --cur;
-        Expr* acc = suffix_zero[cur].second;
-        for (usize j = cur; j < end; ++j) {
-            acc = comma(exc_temp(j), acc);
-            suffix_zero[j + 1] = {true, acc};
+    auto chain_to_mark = [&](usize end) -> Expr* {
+        if (end <= mark) return nullptr;
+        usize rel = end - mark;
+        usize cur = rel;
+        while (!suffix_mark[cur].first) --cur;
+        Expr* acc = suffix_mark[cur].second;
+        for (usize j = cur; j < rel; ++j) {
+            acc = comma(exc_temp(mark + j), acc);
+            suffix_mark[j + 1] = {true, acc};
         }
         return acc;
     };
@@ -1308,8 +1318,8 @@ Expr* Parser::flush_temps_slow(usize mark) {
                 Override no_check(no_exc_check_, true);
                 Expr* d = r.inner;
                 usize end = min(r.temps, temps_.size()), split = std::clamp(r.outer, mark, end);
-                if (mark == 0 && split == 0 && !suffix_zero.empty()) {
-                    d = comma(d, chain_to_zero(end));
+                if (split == mark && !suffix_mark.empty()) {
+                    d = comma(d, chain_to_mark(end));
                 } else {
                     for (usize i = end; i-- > split;) d = comma(d, exc_temp(i));
                 }

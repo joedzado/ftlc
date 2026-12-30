@@ -1778,10 +1778,15 @@ static void propagate_constant_copies(Module& m, const Vec<u32>& start, const Ve
             bool ok = true, first = true;
             for (u32 s = start[g]; s < start[g + 1] && ok; ++s) {
                 const Inst* c = sites[s].call;
+                const Inst* arg = c->ops[k];
+                if (arg->op != Op::Alloca || arg->imm <= 0 || arg->imm > 64) {
+                    ok = false;
+                    break;
+                }
                 Unique<Addressed>& ad = callers[sites[s].caller];
                 if (!ad) ad = std::make_unique<Addressed>(*m.funcs[sites[s].caller], is_alloca);
                 ConstImage img;
-                ok = image_before(*ad, c->ops[k], c, c, img, 0);
+                ok = image_before(*ad, arg, c, c, img, 0);
                 for (usize q = 0; q < 64; ++q)
                     all.known[q] = all.known[q] && img.known[q] && (first || all.v[q] == img.v[q]), all.v[q] = img.v[q];
                 first = false;

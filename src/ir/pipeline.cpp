@@ -294,31 +294,50 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             promote_allocas(f);
         }
-        merge_narrow_stores(f);
-        if (GATED(has_choice_loads(f), load_through_alloca_phis(f))) {
-            eliminate_dead_code(f);
-            sroa(f, {.vectors = false, .fields = true, .promote = true});
+        if (!m.optimize_size) {
+            merge_narrow_stores(f);
+            if (GATED(has_choice_loads(f), load_through_alloca_phis(f))) {
+                eliminate_dead_code(f);
+                sroa(f, {.vectors = false, .fields = true, .promote = true});
+            }
         }
         if (!f.switches.empty()) {
             switches_to_branches(f);
-            if (switch_table_candidates(f) && form_switch_tables(m, f)) clean(), drop_single_phis(f);
+            if (!m.optimize_size && switch_table_candidates(f) && form_switch_tables(m, f)) clean(), drop_single_phis(f);
         }
         thread_constant_branches(f);
-        bool lanes = vector_lane_accesses(m, f);
+        bool lanes = !m.optimize_size && vector_lane_accesses(m, f);
         if (lanes) eliminate_dead_code(f);
         if (sroa(f)) {
             eliminate_dead_code(f);
             thread_constant_branches(f);
         }
         if (lanes && vector_from_lane_loads(f)) eliminate_dead_code(f);
-        if (float_phi_webs(f)) simplify(f), eliminate_dead_code(f);
-        if ((tables = constant_local_tables(m, f))) fold_unwritten_loads(m, f), eliminate_dead_code(f);
+        if (!m.optimize_size && float_phi_webs(f)) simplify(f), eliminate_dead_code(f);
+        if (!m.optimize_size && (tables = constant_local_tables(m, f))) fold_unwritten_loads(m, f), eliminate_dead_code(f);
         if (sanitize.checks && fold_ranged_checks(f)) [[unlikely]] clean();
-        if (widen_sign_extensions(f)) eliminate_dead_code(f);
-        if (widen_counted_extensions(f)) eliminate_dead_code(f);
-        if (GATED(any_inst(f, [](const Inst* i) { return is_ivec_ty(i->ty); }), fold_vector_constants(m, f)))
+        if (!m.optimize_size && widen_sign_extensions(f)) eliminate_dead_code(f);
+        if (!m.optimize_size && widen_counted_extensions(f)) eliminate_dead_code(f);
+        if (!m.optimize_size && GATED(any_inst(f, [](const Inst* i) { return is_ivec_ty(i->ty); }), fold_vector_constants(m, f)))
             eliminate_dead_code(f);
         number_blocks(f);
+        if (m.optimize_size) {
+            simplify_rounds(f, 2, false);
+            local_value_numbering(m, f);
+            eliminate_dead_code(f);
+            if (fold_exception_flag(m, f)) simplify_cfg(f), eliminate_dead_code(f);
+            if (thread_decided_branches(f)) simplify_cfg(f);
+            if (bool signs = false; fold_dominated_branches(f, !m.null_checks, &signs)) {
+                if (signs) simplify(f);
+                simplify_cfg(f);
+                eliminate_dead_code(f);
+            }
+            if_convert_rounds(1);
+            merge_duplicate_phis(f);
+            if constexpr (lowers_target_ops)
+                if (lower_target_ops(f)) simplify(f), eliminate_dead_code(f);
+            canonicalize_constants(f);
+        } else {
         bool loops = has_cycle(f, true);
         if (GATED(loops, propagate_loop_constants(f))) {
             clean();
@@ -579,6 +598,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if constexpr (arch_info.arch == Arch::A64)
             if (fold_packed_bytes(f)) eliminate_dead_code(f);
         sink_single_uses(f);
+        }
     }
     realign_locals(f);
     if (!f.switches.empty()) lower_switches(f, target_has_jump_tables), canonicalize_constants(f);
@@ -1105,7 +1125,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         if (combine_sincos(f, sincos)) eliminate_dead_code(f);
         list_calls(f);
     });
-    if (level >= 2) {
+    if (level >= 2 && !m.optimize_size) {
         Vec<Function*> candidates;
         compute_write_summaries(m, &candidates);
         if (!candidates.empty()) {

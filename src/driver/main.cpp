@@ -4922,6 +4922,7 @@ int compile_main(Options& opt) {
                 pid_t pid = ::fork();
                 if (pid == 0) {
                     ::close(pfd[0]);
+                    if (!std::getenv("FTLC_THREADS")) ::setenv("FTLC_THREADS", "2", 0);
                     ::execvp(main_argv[0], cargv.data());
                     ::_exit(127);
                 } else if (pid > 0) {

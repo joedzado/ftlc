@@ -2055,7 +2055,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             for (Function* f : scc) compute_float_leaf(f);
         UnorderedMap<const Function*, u32> member_pos;
         Vec<u32> member_size;
-        bool split = !vector_only && scc.size() >= split_scc;
+        bool split = !vector_only && scc.size() >= (m.optimize_size ? usize{16} : split_scc);
         bool members = !vector_only && scc.size() > 1 && !split;
         if (scc.size() > 1)
             for (Function* g : scc) member_pos.emplace(g, u32(member_pos.size()));
@@ -2146,7 +2146,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     if (!inlining_edge(i, f) && !(hot && hot->shared(i))) continue;
                     calls.push_back(i);
                     if (!vector_only
-                        && (i->callee->declared_inline || i->callee->in_class || float_leaf[id(i->callee)]
+                        && ((!m.optimize_size && (i->callee->declared_inline || i->callee->in_class || float_leaf[id(i->callee)]))
                             || (runtime_vector[id(i->callee)] && !(split && member_pos.contains(i->callee)))))
                         depth_known = true;
                 }
@@ -2206,14 +2206,14 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                                && !(guessed && guess_ignored(c)) && !(arm && arm_ignored(c)) && !steady_arm(c);
                        }();
             };
-            if (!vector_only && !depth_known && size < caller_cap)
+            if (!vector_only && !m.optimize_size && !depth_known && size < caller_cap)
                 for (Inst* i : calls)
                     if (Function* g = i->callee; size_of[id(g)] > folded_limit
                         && size_of[id(g)] <= const_arg_inline_limit && (ranged_args(i) & branchy[id(g)])) {
                         depth_known = true;
                         break;
                     }
-            if (!vector_only && !depth_known && size < caller_cap)
+            if (!vector_only && !m.optimize_size && !depth_known && size < caller_cap)
                 for (Inst* i : calls)
                     if (Function* g = i->callee; size_of[id(g)] > single_site_limit
                         && size_of[id(g)] <= single_site_loop_limit && sites(g) == 1 && !g->is_runtime
@@ -2427,6 +2427,12 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 bool vector =gs <= vector_limit && size < 2 * caller_cap
                     && vector_code(g, f->is_runtime || in_loop.contains(c))
                     && !(recursive[id(f)] && loopy[gi]);
+                bool ai_chain = ai_wrapper[gi] && f->always_inline && gs <= ai_wrapper_limit;
+                if (!vector_only && m.optimize_size && !g->always_inline && !ai_chain && !vector
+                    && !intrinsic[gi] && gs > cold_inline_cost
+                    && !(live_sites(g) == 1 && !recursive[gi] && gs <= 120)
+                    && !Facts::on && !inline_notes_on)
+                    continue;
                 u32 live_f = 0;
                 auto loop_callee_fits = [&](const Inst* call) {
                     return !recursive[id(f)] && runs_every_iteration(*f, call->block)
@@ -2476,7 +2482,6 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                             ok = true, gs = kept;
                     }
                 }
-                bool ai_chain = ai_wrapper[gi] && f->always_inline && gs <= ai_wrapper_limit;
                 if (!ok && !vector_only && (g->always_inline || ai_chain) && !recursive[gi] && gs <= always_attr_limit
                     && size < always_attr_caller_cap)
                     ok = true;

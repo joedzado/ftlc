@@ -382,12 +382,19 @@ struct IncludeText {
         usize pos = 0, g_line = 0;
         for (usize i = 0; pos <= src.size(); ++i) {
             if (!g.empty() && d > 0 && !in_comment && (!branch || defined) && (!close_line || branch)) {
-                usize hit = src.find_first_of("#/", pos);
-                if (hit == StringView::npos) {
-                    pos = src.size() + 1;
+                const char* base = src.data();
+                usize sz = src.size(), p = pos;
+                while (p < sz) {
+                    char ch = base[p];
+                    if (ch == '#') break;
+                    if (ch == '/' && p + 1 < sz && base[p + 1] == '*') break;
+                    ++p;
+                }
+                if (p >= sz) {
+                    pos = sz + 1;
                     break;
                 }
-                usize ls = src.rfind('\n', hit);
+                usize ls = src.rfind('\n', p);
                 usize next_pos = ls == StringView::npos ? 0 : ls + 1;
                 if (next_pos > pos) pos = next_pos;
             }
