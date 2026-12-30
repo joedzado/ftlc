@@ -11725,6 +11725,202 @@ void Parser::parse_lazy(Func* f) {
     no_exc_check_ = sv_check;
 }
 
+u64 Parser::abi_type_hash(Type* t, int depth) {
+    if (!t || depth > 8) return 0x9e3779b97f4a7c15ULL;
+    u64 h = 14695981039346656037ULL;
+    auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ULL; };
+    mix(u64(u8(t->kind)) | (u64(t->size) << 8) | (u64(t->align) << 40));
+    mix(u64(t->cv) | (u64(t->rref) << 8) | (u64(t->copy_in) << 9));
+    if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
+        mix(abi_type_hash(t->base, depth + 1));
+        return h;
+    }
+    if (t->kind == TypeKind::Array) {
+        mix(u64(t->count));
+        mix(abi_type_hash(t->base, depth + 1));
+        return h;
+    }
+    if (t->is_struct()) {
+        StructDef* sd = t->sd;
+        if (!sd || !sd->complete || sd->polymorphic || !sd->vbases.empty() || !sd->bases.empty()
+            || sd->fields.empty() || (sd->tmpl && !sd->bindings.empty())
+            || !trivially_copyable(t) || !trivially_destructible(t)) {
+            mix(reinterpret_cast<uintptr_t>(sd));
+            return h;
+        }
+        mix(u64(sd->is_union) | (u64(sd->fields.size()) << 1));
+        for (const Field& fld : sd->fields) {
+            mix(u64(fld.offset) | (u64(fld.bit_width) << 32) | (u64(fld.bit_offset) << 48));
+            mix(abi_type_hash(fld.ty, depth + 1));
+        }
+        return h;
+    }
+    return h;
+}
+
+bool Parser::same_abi_type(Type* a, Type* b, int depth) {
+    if (a == b) return true;
+    if (!a || !b || depth > 8) return false;
+    if (a->kind != b->kind || a->size != b->size || a->align != b->align
+        || a->rref != b->rref || a->copy_in != b->copy_in)
+        return false;
+    if (a->kind == TypeKind::Ptr || a->kind == TypeKind::Ref)
+        return same_abi_type(a->base, b->base, depth + 1);
+    if (a->kind == TypeKind::Array)
+        return a->count == b->count && same_abi_type(a->base, b->base, depth + 1);
+    if (a->is_struct()) {
+        StructDef *sa = a->sd, *sb = b->sd;
+        if (sa == sb) return true;
+        if (!sa || !sb || !sa->complete || !sb->complete || sa->polymorphic || sb->polymorphic
+            || !sa->vbases.empty() || !sb->vbases.empty() || !sa->bases.empty() || !sb->bases.empty()
+            || sa->is_union != sb->is_union || sa->fields.empty() || sa->fields.size() != sb->fields.size()
+            || (sa->tmpl && !sa->bindings.empty()) || (sb->tmpl && !sb->bindings.empty())
+            || !trivially_copyable(a) || !trivially_copyable(b)
+            || !trivially_destructible(a) || !trivially_destructible(b))
+            return false;
+        for (usize i = 0; i < sa->fields.size(); ++i) {
+            const Field &fa = sa->fields[i], &fb = sb->fields[i];
+            if (fa.offset != fb.offset || fa.bit_width != fb.bit_width || fa.bit_offset != fb.bit_offset
+                || !same_abi_type(fa.ty, fb.ty, depth + 1))
+                return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+bool Parser::is_shape_reusable_body(const Func* f) const {
+    if (!f || !f->body) return false;
+    auto is_local = [&](const Var* v) {
+        if (!v) return false;
+        for (const Var* p : f->params) if (p == v) return true;
+        for (const Var* l : f->locals) if (l == v) return true;
+        return false;
+    };
+    SmallVec<const Stmt*, 32> sstack;
+    SmallVec<const Expr*, 64> estack;
+    sstack.push_back(f->body);
+    usize budget = 256;
+    while (!sstack.empty() || !estack.empty()) {
+        if (budget-- == 0) return false;
+        if (!estack.empty()) {
+            const Expr* e = estack.back();
+            estack.pop_back();
+            if (!e) continue;
+            switch (e->kind) {
+                case ExprKind::Var:
+                    if (!is_local(e->var)) return false;
+                    break;
+                case ExprKind::Str:
+                case ExprKind::Syscall:
+                case ExprKind::StmtExpr:
+                    return false;
+                case ExprKind::Call: {
+                    const Func* cal = e->fn;
+                    if (!cal) return false;
+                    if (cal != f && !cal->runtime && (cal->inst_of || cal->cls)) return false;
+                    for (const Expr* a : e->cargs()) estack.push_back(a);
+                    break;
+                }
+                case ExprKind::InitList:
+                case ExprKind::Fma:
+                    for (const Expr* a : e->cargs()) estack.push_back(a);
+                    break;
+                case ExprKind::Cond:
+                    estack.push_back(e->third());
+                    break;
+                default:
+                    if (e->fn && e->kind != ExprKind::Member) return false;
+                    break;
+            }
+            if (e->a) estack.push_back(e->a);
+            if (e->b) estack.push_back(e->b);
+            continue;
+        }
+        const Stmt* s = sstack.back();
+        sstack.pop_back();
+        if (!s) continue;
+        switch (s->kind) {
+            case StmtKind::Block:
+                for (const Stmt* c : s->clist()) sstack.push_back(c);
+                break;
+            case StmtKind::Expr:
+            case StmtKind::Decl:
+            case StmtKind::Return:
+                if (s->expr) estack.push_back(s->expr);
+                break;
+            case StmtKind::If:
+                if (s->expr) estack.push_back(s->expr);
+                if (s->body) sstack.push_back(s->body);
+                if (s->else_stmt()) sstack.push_back(s->else_stmt());
+                break;
+            case StmtKind::While:
+            case StmtKind::DoWhile:
+                if (s->expr) estack.push_back(s->expr);
+                if (s->body) sstack.push_back(s->body);
+                break;
+            case StmtKind::For:
+                if (s->init) sstack.push_back(s->init);
+                if (s->expr) estack.push_back(s->expr);
+                if (s->step_expr()) estack.push_back(s->step_expr());
+                if (s->body) sstack.push_back(s->body);
+                break;
+            case StmtKind::Break:
+            case StmtKind::Continue:
+            case StmtKind::Empty:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+bool Parser::try_shape_alias(Func* f, u32 raw_pos, u64& out_key) {
+    out_key = 0;
+    if (!f || !f->lazy || !f->ty || f->ty->kind != TypeKind::Func) return false;
+    if (f->is_virtual || f->address_used || f->constexpr_kind != 0 || f->ty->variadic) return false;
+    if ((f->attrs & (FnAttr::Naked | FnAttr::NoReturn)) || contracts_of(f) || late_lambdas_.contains(f)) return false;
+    Type* ret = f->ty->base;
+    if (!ret || ret == auto_ret_ || ret == auto_ref_ret_ || ret == decltype_auto_ret_) return false;
+    u64 h = 14695981039346656037ULL;
+    auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ULL; };
+    mix(raw_pos);
+    mix(u64(f->hidden) | (u64(f->is_ctor) << 8) | (u64(f->is_static) << 9)
+        | (u64(f->const_method) << 10) | (u64(f->method == S_dtor) << 11) | (u64(f->is_noexcept) << 12));
+    mix(abi_type_hash(ret));
+    mix(u64(f->ty->params.size()));
+    for (Type* p : f->ty->params) mix(abi_type_hash(p));
+    mix(abi_type_hash(f->cls));
+    for (const auto& [sym, ta] : f->lazy->bindings) {
+        if (ta.which != TArg::None || ta.vph != 0) return false;
+        mix(sym);
+        if (ta.ty) mix(abi_type_hash(ta.ty));
+        else mix(u64(ta.value) ^ 0x517cc1b727220a95ULL);
+    }
+    if (!h) h = 1;
+    out_key = h;
+    auto it = shape_protos_.find(h);
+    if (it == shape_protos_.end()) return false;
+    const ShapeProto& sp = it->second;
+    Func* proto = sp.fn;
+    if (!proto || proto == f || !proto->body || proto->link || proto->address_used
+        || sp.raw_pos != raw_pos || sp.n_bindings != u32(f->lazy->bindings.size())
+        || proto->hidden != f->hidden || proto->is_ctor != f->is_ctor
+        || proto->is_static != f->is_static || proto->const_method != f->const_method
+        || proto->is_noexcept != f->is_noexcept || proto->runtime != f->runtime
+        || proto->ty->params.size() != f->ty->params.size()
+        || !same_abi_type(proto->ty->base, f->ty->base)
+        || !same_abi_type(proto->cls, f->cls))
+        return false;
+    for (usize i = 0; i < f->ty->params.size(); ++i)
+        if (!same_abi_type(proto->ty->params[i], f->ty->params[i])) return false;
+    f->link = proto;
+    f->lazy = nullptr;
+    use(proto);
+    return true;
+}
+
 void Parser::parse_lazy_body(Func* f) {
     settle_nx(f);
     if (auto it = late_lambdas_.find(f); it != late_lambdas_.end()) {
@@ -11756,6 +11952,10 @@ void Parser::parse_lazy_body(Func* f) {
         complete_grown(f->ty->base);
         for (Type* p : f->ty->params) complete_grown(p);
     }
+    u32 raw_pos = f->lazy ? f->lazy->pos : 0;
+    u32 raw_nbind = f->lazy ? u32(f->lazy->bindings.size()) : 0;
+    u64 shape_key = 0;
+    if (raw_pos && try_shape_alias(f, raw_pos, shape_key)) return;
     SavedState s = save();
     BodyState bs = save_body_state();
     bool saved_cxx = prog_.cxx;
@@ -11789,6 +11989,8 @@ void Parser::parse_lazy_body(Func* f) {
     restore(s);
     user_pos_ = saved_user_pos;
     if (unit_langs_) set_lang(saved_cxx);
+    if (shape_key && f->body && !f->link && !f->body_errors && !f->address_used && is_shape_reusable_body(f))
+        shape_protos_.try_emplace(shape_key, ShapeProto{f, raw_pos, raw_nbind});
 }
 
 bool Parser::is_parallel_wave_eligible(const Func* f) const {

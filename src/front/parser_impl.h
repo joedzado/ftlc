@@ -2225,6 +2225,16 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool class_arg_mismatch(TemplateDef* td, const Vec<Expr*>& args);
     int instance_in_hierarchy(Type* t, TemplateDef* x);
     UnorderedMap<Pair<const Type*, const Type*>, bool, PtrPairHash> literal_mismatch_memo_;
+    struct ShapeProto {
+        Func* fn = nullptr;
+        u32 raw_pos = 0;
+        u32 n_bindings = 0;
+    };
+    UnorderedMap<u64, ShapeProto> shape_protos_;
+    u64 abi_type_hash(Type* t, int depth = 0);
+    bool same_abi_type(Type* a, Type* b, int depth = 0);
+    bool try_shape_alias(Func* f, u32 raw_pos, u64& out_key);
+    bool is_shape_reusable_body(const Func* f) const;
     UnorderedMap<Pair<const TemplateDef*, const TemplateDef*>, bool, PtrPairHash> same_head_memo_;
     Vec<usize> recover_starts_;
     struct Poison {
