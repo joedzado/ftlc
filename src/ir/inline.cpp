@@ -1927,6 +1927,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         number_blocks(*f);
         usize k = id(f);
         sized[k] = 1;
+        if (!vector_only && call_sites[k] == 0) {
+            size_of[k] = code_size(*f, true) + f->late_size;
+            return;
+        }
         frame_of[k] = frame_bytes(*f);
         auto kept_strlen = [&] {
             u32 extra = 0;
@@ -2682,7 +2686,11 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                         number_blocks(*f);
                     });
                 } else if (!keep_o0) {
-                    cleanup_function(m, *f);
+                    if (!vector_only && call_sites[id(f)] == 1 && !recursive[id(f)]
+                        && !(f->attrs & FnAttr::NoInline) && !f->calls_setjmp && size <= inline_limit)
+                        simplify_cfg(*f);
+                    else
+                        cleanup_function(m, *f);
                     vector_inlined = true;
                     if (vector_only) f->o0_vector = true;
                 }
