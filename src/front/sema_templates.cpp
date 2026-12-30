@@ -9525,6 +9525,283 @@ bool Parser::sat_memo_key(const Vec<TArg>& args, String& key) {
     return true;
 }
 
+TemplateDef::ConstraintPlan* Parser::get_constraint_plan(TemplateDef* td) {
+    if (td->constraint_plan) return td->constraint_plan;
+    using CP = TemplateDef::ConstraintPlan;
+    auto* cp = arena().make<CP>();
+    td->constraint_plan = cp;
+    cp->status = CP::Bail;
+    if (!td->head_req_pos || td->trailing_req_pos || td->owner) return cp;
+    for (const TParamDef& tp : td->params)
+        if (tp.constraint_pos) return cp;
+    usize rp = td->head_req_pos;
+    usize end = requires_clause_end(rp);
+    if (rp >= end) return cp;
+    usize p = rp;
+    bool ok = true;
+    auto find_tparam = [&](u32 sym) -> i32 {
+        for (usize i = 0; i < td->params.size(); ++i)
+            if (td->params[i].sym == sym && td->params[i].is_type && !td->params[i].is_pack) return i32(i);
+        return -1;
+    };
+    auto find_concept = [&](u32 sym) -> ConceptDef* {
+        auto it = concept_defs_.find(sym);
+        if (it == concept_defs_.end() || !it->second) return nullptr;
+        ConceptDef* best = nullptr;
+        for (ConceptDef* c = it->second; c; c = c->other) {
+            if (c->ns == td->ns || c->ns == 0) {
+                if (best) return nullptr;
+                best = c;
+            }
+        }
+        return best;
+    };
+    auto add_op = [&](CP::TypeOp op) -> u16 {
+        u16 id = u16(cp->type_ops.size());
+        cp->type_ops.push_back(op);
+        return id;
+    };
+    auto add_node = [&](CP::Node n) -> u16 {
+        u16 id = u16(cp->nodes.size());
+        cp->nodes.push_back(std::move(n));
+        return id;
+    };
+    auto parse_type_op = [&](auto&& self_ty) -> u16 {
+        if (!ok || p >= end) { ok = false; return 0; }
+        bool is_const = false;
+        if (toks_[p].kind == Tok::KwConst) { is_const = true; ++p; }
+        if (p + 2 < end && toks_[p].kind == Tok::Ident && toks_[p].sym == S_std && toks_[p + 1].kind == Tok::ColonColon)
+            p += 2;
+        if (p >= end || toks_[p].kind != Tok::Ident) { ok = false; return 0; }
+        u32 sym = toks_[p].sym;
+        u16 id = 0;
+        if (i32 pi = find_tparam(sym); pi >= 0) {
+            ++p;
+            id = add_op({CP::TypeOp::TParam, u16(pi)});
+        } else {
+            StringView nm = interner().name(sym);
+            CP::TypeOp::Kind tk = CP::TypeOp::TParam;
+            if (nm == "remove_cvref_t") tk = CP::TypeOp::RemoveCvRef;
+            else if (nm == "remove_cv_t") tk = CP::TypeOp::RemoveCv;
+            else if (nm == "decay_t") tk = CP::TypeOp::Decay;
+            else { ok = false; return 0; }
+            ++p;
+            if (p >= end || toks_[p].kind != Tok::Lt) { ok = false; return 0; }
+            ++p;
+            u16 inner = self_ty(self_ty);
+            if (!ok || p >= end || toks_[p].kind != Tok::Gt) { ok = false; return 0; }
+            ++p;
+            id = add_op({tk, inner});
+        }
+        if (p < end && toks_[p].kind == Tok::KwConst) { is_const = true; ++p; }
+        if (p < end && toks_[p].kind == Tok::Amp) {
+            ++p;
+            id = add_op({is_const ? CP::TypeOp::ConstLRef : CP::TypeOp::LRef, id});
+        } else if (p < end && toks_[p].kind == Tok::AmpAmp) {
+            if (is_const) { ok = false; return 0; }
+            ++p;
+            id = add_op({CP::TypeOp::RRef, id});
+        } else if (is_const) {
+            ok = false;
+            return 0;
+        }
+        return id;
+    };
+    auto parse_or = [&](auto&& self_or) -> u16 {
+        auto parse_atom = [&](auto&& self_atom) -> u16 {
+            if (!ok || p >= end) { ok = false; return 0; }
+            if (toks_[p].kind == Tok::Bang) {
+                ++p;
+                u16 a = self_atom(self_atom);
+                CP::Node n;
+                n.kind = CP::Node::Not;
+                n.a = a;
+                return add_node(std::move(n));
+            }
+            if (toks_[p].kind == Tok::LParen) {
+                ++p;
+                u16 inner = self_or(self_or);
+                if (!ok || p >= end || toks_[p].kind != Tok::RParen) { ok = false; return 0; }
+                ++p;
+                return inner;
+            }
+            if (toks_[p].kind == Tok::KwTrue || toks_[p].kind == Tok::KwFalse) {
+                CP::Node n;
+                n.kind = CP::Node::BoolLit;
+                n.bval = toks_[p].kind == Tok::KwTrue;
+                ++p;
+                return add_node(std::move(n));
+            }
+            bool had_std = false;
+            if (p + 2 < end && toks_[p].kind == Tok::Ident && toks_[p].sym == S_std && toks_[p + 1].kind == Tok::ColonColon) {
+                had_std = true;
+                p += 2;
+            }
+            if (p >= end || toks_[p].kind != Tok::Ident) { ok = false; return 0; }
+            u32 sym = toks_[p].sym;
+            StringView nm = interner().name(sym);
+            if (nm.ends_with("_v")) {
+                StringView base = nm.substr(0, nm.size() - 2);
+                if (type_trait_name(base) && p + 1 < end && toks_[p + 1].kind == Tok::Lt) {
+                    p += 2;
+                    CP::Node n;
+                    n.kind = CP::Node::Trait;
+                    n.trait_base = base;
+                    while (ok && p < end) {
+                        n.type_args.push_back(parse_type_op(parse_type_op));
+                        if (!ok) return 0;
+                        if (p < end && toks_[p].kind == Tok::Comma) { ++p; continue; }
+                        if (p < end && toks_[p].kind == Tok::Gt) { ++p; break; }
+                        ok = false;
+                        return 0;
+                    }
+                    if (!ok || n.type_args.empty()) { ok = false; return 0; }
+                    return add_node(std::move(n));
+                }
+            }
+            if (!had_std) {
+                if (ConceptDef* cd = find_concept(sym); cd && p + 1 < end && toks_[p + 1].kind == Tok::Lt) {
+                    p += 2;
+                    CP::Node n;
+                    n.kind = CP::Node::Concept;
+                    n.cd = cd;
+                    while (ok && p < end) {
+                        n.type_args.push_back(parse_type_op(parse_type_op));
+                        if (!ok) return 0;
+                        if (p < end && toks_[p].kind == Tok::Comma) { ++p; continue; }
+                        if (p < end && toks_[p].kind == Tok::Gt) { ++p; break; }
+                        ok = false;
+                        return 0;
+                    }
+                    if (!ok || n.type_args.empty()) { ok = false; return 0; }
+                    return add_node(std::move(n));
+                }
+            }
+            ok = false;
+            return 0;
+        };
+        auto parse_and = [&]() -> u16 {
+            u16 lhs = parse_atom(parse_atom);
+            while (ok && p < end && toks_[p].kind == Tok::AmpAmp) {
+                ++p;
+                u16 rhs = parse_atom(parse_atom);
+                CP::Node n;
+                n.kind = CP::Node::And;
+                n.a = lhs;
+                n.b = rhs;
+                lhs = add_node(std::move(n));
+            }
+            return lhs;
+        };
+        u16 lhs = parse_and();
+        while (ok && p < end && toks_[p].kind == Tok::PipePipe) {
+            ++p;
+            u16 rhs = parse_and();
+            CP::Node n;
+            n.kind = CP::Node::Or;
+            n.a = lhs;
+            n.b = rhs;
+            lhs = add_node(std::move(n));
+        }
+        return lhs;
+    };
+    u16 root = parse_or(parse_or);
+    if (ok && p == end) {
+        cp->status = CP::Ready;
+        cp->root = root;
+    }
+    return cp;
+}
+
+bool Parser::try_eval_constraint_plan(TemplateDef* td, const Vec<TArg>& args, bool& out) {
+    using CP = TemplateDef::ConstraintPlan;
+    CP* cp = get_constraint_plan(td);
+    if (cp->status != CP::Ready) return false;
+    auto eval_ty = [&](auto&& self_ty, u16 id) -> Type* {
+        const CP::TypeOp& op = cp->type_ops[id];
+        switch (op.kind) {
+            case CP::TypeOp::TParam:
+                return op.idx < args.size() ? args[op.idx].ty : nullptr;
+            case CP::TypeOp::RemoveCvRef: {
+                Type* t = self_ty(self_ty, op.idx);
+                if (!t) return nullptr;
+                if (t->kind == TypeKind::Ref) t = Types::pointee(t);
+                return Types::unqual(t);
+            }
+            case CP::TypeOp::RemoveCv: {
+                Type* t = self_ty(self_ty, op.idx);
+                return t ? Types::unqual(t) : nullptr;
+            }
+            case CP::TypeOp::Decay: {
+                Type* t = self_ty(self_ty, op.idx);
+                if (!t) return nullptr;
+                if (t->kind == TypeKind::Ref) t = Types::pointee(t);
+                if (t->kind == TypeKind::Array) return ptr(t->elem());
+                if (t->kind == TypeKind::Func) return ptr(t);
+                return Types::unqual(t);
+            }
+            case CP::TypeOp::LRef: {
+                Type* t = self_ty(self_ty, op.idx);
+                return t ? collapse_ref(t, false) : nullptr;
+            }
+            case CP::TypeOp::RRef: {
+                Type* t = self_ty(self_ty, op.idx);
+                return t ? collapse_ref(t, true) : nullptr;
+            }
+            case CP::TypeOp::ConstLRef: {
+                Type* t = self_ty(self_ty, op.idx);
+                return t ? collapse_ref(Types::qual(t, Type::cv_const), false) : nullptr;
+            }
+        }
+        return nullptr;
+    };
+    bool ok = true;
+    auto eval_node = [&](auto&& self, u16 id) -> bool {
+        const CP::Node& n = cp->nodes[id];
+        switch (n.kind) {
+            case CP::Node::BoolLit: return n.bval;
+            case CP::Node::Not: return !self(self, n.a);
+            case CP::Node::And: return self(self, n.a) && self(self, n.b);
+            case CP::Node::Or: return self(self, n.a) || self(self, n.b);
+            case CP::Node::Trait: {
+                Scratch<Type*> tb(type_scratch_);
+                Vec<Type*>& ts = tb.v;
+                ts.reserve(n.type_args.size());
+                bool need_complete = n.trait_base != "is_same" && n.trait_base != "is_const" && n.trait_base != "is_volatile";
+                for (u16 tid : n.type_args) {
+                    Type* t = eval_ty(eval_ty, tid);
+                    if (!t) { ok = false; return false; }
+                    if (need_complete) {
+                        Type* y = t->kind == TypeKind::Ref ? t->base : t;
+                        if (y) {
+                            complete_lazy(y->kind == TypeKind::Array ? y->elem() : y);
+                            if (y->mem_of) complete_lazy(y->mem_of);
+                        }
+                    }
+                    ts.push_back(t);
+                }
+                return trait_value(n.trait_base, ts);
+            }
+            case CP::Node::Concept: {
+                Vec<TArg> cargs;
+                cargs.reserve(n.type_args.size());
+                for (u16 tid : n.type_args) {
+                    Type* t = eval_ty(eval_ty, tid);
+                    if (!t) { ok = false; return false; }
+                    cargs.push_back(TArg{t, 0});
+                }
+                return eval_concept(n.cd, std::move(cargs));
+            }
+        }
+        ok = false;
+        return false;
+    };
+    bool res = eval_node(eval_node, cp->root);
+    if (!ok) return false;
+    out = res;
+    return true;
+}
+
 bool Parser::check_constraints_impl(TemplateDef* td, const Vec<TArg>& args, DeduceWhy* why) {
     auto replay = [&](const TemplateDef::SatMemo& m) {
         if (m.ok || !why) return;
@@ -9532,6 +9809,10 @@ bool Parser::check_constraints_impl(TemplateDef* td, const Vec<TArg>& args, Dedu
         if (m.why_kind == DeduceWhy::Constraint) why->param = m.why_param, why->a = m.why_a;
     };
     Override pattern(in_pattern_, in_pattern_ && any_dependent(args));
+    if (!why && !in_pattern_ && !any_dependent(args) && !verify_memos()) {
+        bool fast_ok = false;
+        if (try_eval_constraint_plan(td, args, fast_ok)) return fast_ok;
+    }
     String key;
     bool keep = sat_memo_key(args, key);
     if (keep)

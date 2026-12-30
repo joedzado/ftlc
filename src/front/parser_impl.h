@@ -322,6 +322,28 @@ struct TemplateDef : TemplateDecl {
         Type* why_a;
     };
     LazyStringMap<SatMemo> sat_memo;
+    struct ConstraintPlan {
+        enum Status : u8 { Unbuilt = 0, Ready = 1, Bail = 2 };
+        struct TypeOp {
+            enum Kind : u8 { TParam, RemoveCvRef, RemoveCv, Decay, LRef, RRef, ConstLRef };
+            Kind kind = TParam;
+            u16 idx = 0;
+        };
+        struct Node {
+            enum Kind : u8 { And, Or, Not, Concept, Trait, BoolLit };
+            Kind kind = BoolLit;
+            u16 a = 0, b = 0;
+            struct ConceptDef* cd = nullptr;
+            StringView trait_base;
+            ThinVec<u16> type_args;
+            bool bval = false;
+        };
+        Status status = Unbuilt;
+        u16 root = 0;
+        Vec<TypeOp> type_ops;
+        Vec<Node> nodes;
+    };
+    ConstraintPlan* constraint_plan = nullptr;
     struct FastFuncSig {
         usize body_pos = 0;
         Type* ret_pat = nullptr;
@@ -2164,6 +2186,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool check_constraints(TemplateDef* td, const Vec<TArg>& args);
     struct DeduceWhy;
     bool check_constraints_impl(TemplateDef* td, const Vec<TArg>& args, DeduceWhy* why);
+    TemplateDef::ConstraintPlan* get_constraint_plan(TemplateDef* td);
+    bool try_eval_constraint_plan(TemplateDef* td, const Vec<TArg>& args, bool& out);
     bool check_constraints_uncached(TemplateDef* td, const Vec<TArg>& args, DeduceWhy* why);
     bool sat_memo_key(const Vec<TArg>& args, String& key);
     static bool incomplete_class_in(const Type* t, int depth);
