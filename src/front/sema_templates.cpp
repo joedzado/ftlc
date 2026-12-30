@@ -4742,9 +4742,20 @@ Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
     if (is_ctad_placeholder(ty) && init->ty->is_class() && init->ty->sd->tmpl == ty->tmpl) {
         ty = Types::unqual(init->ty);
     } else if (is_ctad_placeholder(ty)) {
-        Vec<Expr*> args{init};
-        if (init->kind == ExprKind::InitList) args = init->args();
-        ty = ctad_deduce(ty, args, loc);
+        if (init->kind == ExprKind::Str && init->ty && ty->tmpl) {
+            CtadStrKey ck{ty->tmpl, init->ty};
+            if (auto it = ctad_str_cache_.find(ck); it != ctad_str_cache_.end()) {
+                ty = it->second;
+            } else {
+                Vec<Expr*> args{init};
+                ty = ctad_deduce(ty, args, loc);
+                if (ty) ctad_str_cache_.emplace(ck, ty);
+            }
+        } else {
+            Vec<Expr*> args{init};
+            if (init->kind == ExprKind::InitList) args = init->args();
+            ty = ctad_deduce(ty, args, loc);
+        }
     }
     if (!structural(ty)) fatal(loc, "'{}' cannot be a template argument: it is not a structural type", Types::display(ty));
     Var* g = nttp_global(ty, nullptr, 0);
@@ -8344,6 +8355,76 @@ bool Parser::deduce_impl(TemplateDef* td, Vec<Expr*>& args, Vec<TArg>& out, Dedu
     Type* pat = td->pattern;
     if (pat->kind != TypeKind::Func) return false;
     usize np = pat->params.size();
+    if (!fixed && !td->owner && out.empty() && td->params.size() == 1 && np == 1 && !pat->variadic) {
+        const TParamDef& tp = td->params[0];
+        if (tp.is_type && !tp.is_template) {
+            if (!tp.is_pack && args.size() == 1) {
+                Expr* a = args[0];
+                if (a && a->ty && !a->ty->pack && a->kind != ExprKind::InitList && a->kind != ExprKind::FuncRef) {
+                    Type* base = unref(a->ty);
+                    if (base->kind != TypeKind::Func && base->kind != TypeKind::Array) {
+                        Type* pp = pat->params[0];
+                        u8 rcv = pp->kind == TypeKind::Ref && pp->base ? (pp->pcv | pp->base->cv) : 0;
+                        Type* deduced = nullptr;
+                        if (pp->kind == TypeKind::Ref && !pp->copy_in && !pp->rref && pp->base
+                            && pp->base->kind == TypeKind::TParam && pp->base->count == 0
+                            && (rcv & Type::cv_const) && !(rcv & Type::cv_volatile)) {
+                            deduced = Types::unqual(base);
+                        } else if (pp->kind == TypeKind::Ref && !pp->copy_in && pp->rref && pp->base
+                                   && pp->base->kind == TypeKind::TParam && pp->base->count == 0 && !rcv) {
+                            deduced = (a->is_lvalue() && !a->xvalue) ? Types::ref(base) : Types::unqual(base);
+                        } else if (pp->kind == TypeKind::TParam && pp->count == 0 && !pp->cv) {
+                            deduced = Types::unqual(base);
+                        }
+                        if (deduced) {
+                            out.push_back({deduced, 0});
+                            if (why) why->kind = DeduceWhy::Substitution;
+                            if (!td->guide_ret && !(td->is_ctor && !td->owner) && signature_may_fail(td, &out)
+                                && !instantiate_func(td, out))
+                                return false;
+                            if (why) why->kind = DeduceWhy::None;
+                            return !td->constraints() || check_constraints_impl(td, out, why);
+                        }
+                    }
+                }
+            } else if (tp.is_pack && !args.empty()) {
+                Type* pp = pat->params[0];
+                u8 rcv = pp->kind == TypeKind::Ref && pp->base ? (pp->pcv | pp->base->cv) : 0;
+                if (pp->pack && pp->kind == TypeKind::Ref && !pp->copy_in && !pp->rref && pp->base
+                    && pp->base->kind == TypeKind::TParam && pp->base->count == 0
+                    && (rcv & Type::cv_const) && !(rcv & Type::cv_volatile)) {
+                    bool ok_all = true;
+                    for (Expr* a : args) {
+                        if (!a || !a->ty || a->ty->pack || a->kind == ExprKind::InitList
+                            || a->kind == ExprKind::FuncRef) {
+                            ok_all = false;
+                            break;
+                        }
+                        Type* base = unref(a->ty);
+                        if (base->kind == TypeKind::Func || base->kind == TypeKind::Array) {
+                            ok_all = false;
+                            break;
+                        }
+                    }
+                    if (ok_all) {
+                        Type* pk = arena().make<Type>();
+                        pk->kind = TypeKind::TParam;
+                        pk->pack = true;
+                        pk->count = Type::unknown_count;
+                        pk->params.reserve(args.size());
+                        for (Expr* a : args) pk->params.push_back(Types::unqual(unref(a->ty)));
+                        out.push_back({pk, 0});
+                        if (why) why->kind = DeduceWhy::Substitution;
+                        if (!td->guide_ret && !(td->is_ctor && !td->owner) && signature_may_fail(td, &out)
+                            && !instantiate_func(td, out))
+                            return false;
+                        if (why) why->kind = DeduceWhy::None;
+                        return !td->constraints() || check_constraints_impl(td, out, why);
+                    }
+                }
+            }
+        }
+    }
     bool any_pack = np > 1 && any_of(td->params, [](const TParamDef& q) { return q.is_pack; });
     for (usize i = 0; any_pack && i + 1 < np; ++i) {
         Type* pk = find_pack(pat->params[i]);

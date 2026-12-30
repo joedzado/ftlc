@@ -2167,6 +2167,18 @@ class Parser : TokenCursor, ParseState, SoftState {
     Vec<u8> concept_sym_;
     bool is_concept_sym(u32 s) const { return s < concept_sym_.size() && concept_sym_[s]; }
     UnorderedMap<String, u8> concept_cache_;
+    struct CtadStrKey {
+        TemplateDef* td;
+        Type* arr_ty;
+        bool operator==(const CtadStrKey&) const = default;
+    };
+    struct CtadStrHash {
+        usize operator()(const CtadStrKey& k) const {
+            u64 h = reinterpret_cast<uptr>(k.td) ^ (reinterpret_cast<uptr>(k.arr_ty) * 0x9e3779b97f4a7c15ULL);
+            return usize(h ^ (h >> 33));
+        }
+    };
+    UnorderedMap<CtadStrKey, Type*, CtadStrHash> ctad_str_cache_;
     void add_concept(u32 sym, ConceptDef* cd);
     ConceptDef* concept_named(u32 sym, usize k) const;
     int closure_concept(const TemplateDef* td, const Vec<TArg>& args);
