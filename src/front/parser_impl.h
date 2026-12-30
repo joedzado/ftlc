@@ -374,6 +374,17 @@ struct TemplateDef : TemplateDecl {
     ThinVec<ConvertsMemo> converts_memo;
 };
 struct ConceptDef {
+    struct MethodReqPlan {
+        struct Req {
+            u32 method_sym = 0;
+            Type* ret_type = nullptr;
+            bool exact_same = false;
+            bool any_ret = false;
+        };
+        u8 state = 0; // 0=uncompiled, 1=compiled, 2=ineligible
+        bool param_const = false;
+        Vec<Req> reqs;
+    };
     TemplateDef* td;
     usize expr_pos, expr_end;
     u32 ns = 0;
@@ -381,6 +392,7 @@ struct ConceptDef {
     mutable u8 shape = 255;
     ConceptDef* other = nullptr;
     UnorderedMap<Type*, u8> single_type_cache;
+    MethodReqPlan* method_plan = nullptr;
 };
 
 struct NameSlots {
@@ -2161,6 +2173,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     static u8 cv_through(Type* t) { return u8(ref_cv(t) | unref(t)->cv); }
     int closure_accepts(Type* callee, ListRef<Type*> args, bool pred);
     int shape_concept(const ConceptDef* cd, const Vec<TArg>& args);
+    int eval_concept_method_plan(ConceptDef* cd, Type* t);
     bool eval_concept(ConceptDef* cd, Vec<TArg> args);
     bool concept_id_at(usize k);
     bool type_constraint(TArg first);

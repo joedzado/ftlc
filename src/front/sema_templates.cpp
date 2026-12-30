@@ -8991,6 +8991,155 @@ int Parser::shape_concept(const ConceptDef* cd, const Vec<TArg>& args) {
     }
 }
 
+int Parser::eval_concept_method_plan(ConceptDef* cd, Type* t) {
+    using Plan = ConceptDef::MethodReqPlan;
+    if (!cd->method_plan) {
+        Plan* pl = arena().make<Plan>();
+        cd->method_plan = pl;
+        pl->state = 2; // default ineligible until proven
+        static const u32 sym_requires = interner().intern("requires");
+        static const u32 sym_std = interner().intern("std");
+        static const u32 sym_conv = interner().intern("convertible_to");
+        static const u32 sym_same = interner().intern("same_as");
+        usize p = cd->expr_pos, end = cd->expr_end;
+        if (p + 8 >= end) return -1;
+        if (toks_[p].kind != Tok::Ident || toks_[p].sym != sym_requires) return -1;
+        ++p;
+        if (toks_[p].kind != Tok::LParen) return -1;
+        ++p;
+        bool pconst = false;
+        if (p < end && toks_[p].kind == Tok::KwConst) pconst = true, ++p;
+        if (p >= end || toks_[p].kind != Tok::Ident || toks_[p].sym != cd->td->params[0].sym) return -1;
+        ++p;
+        if (p < end && toks_[p].kind == Tok::KwConst) pconst = true, ++p;
+        if (p >= end || toks_[p].kind != Tok::Amp) return -1;
+        ++p;
+        if (p >= end || toks_[p].kind != Tok::Ident) return -1;
+        u32 psym = toks_[p++].sym;
+        if (p >= end || toks_[p].kind != Tok::RParen) return -1;
+        ++p;
+        if (p >= end || toks_[p].kind != Tok::LBrace) return -1;
+        ++p;
+        auto lookup_type_simple = [&](usize& q) -> Type* {
+            if (q >= end || toks_[q].kind != Tok::Ident) return nullptr;
+            u32 s0 = toks_[q].sym;
+            if (q + 2 < end && toks_[q + 1].kind == Tok::ColonColon && toks_[q + 2].kind == Tok::Ident) {
+                u32 s1 = toks_[q + 2].sym;
+                for (u32 ns = cd->ns;; ns = nss_[ns].parent) {
+                    if (const Entry* e = lookup_in(ns, s0, false); e && e->kind == EntryKind::Namespace) {
+                        if (const Entry* te = lookup_in(e->value, s1, false); te && te->kind == EntryKind::Type) {
+                            q += 3;
+                            return static_cast<Type*>(te->p);
+                        }
+                    }
+                    if (!ns) break;
+                }
+                if (s0 == sym_std) {
+                    if (const Entry* te = lookup_q(-2, s1); te && te->kind == EntryKind::Type) {
+                        q += 3;
+                        return static_cast<Type*>(te->p);
+                    }
+                }
+                return nullptr;
+            }
+            for (u32 ns = cd->ns;; ns = nss_[ns].parent) {
+                if (const Entry* te = lookup_in(ns, s0, false); te && te->kind == EntryKind::Type) {
+                    ++q;
+                    return static_cast<Type*>(te->p);
+                }
+                if (!ns) break;
+            }
+            return nullptr;
+        };
+        Vec<Plan::Req> reqs;
+        while (p < end && toks_[p].kind != Tok::RBrace) {
+            if (toks_[p].kind != Tok::LBrace) return -1;
+            ++p;
+            if (p + 5 >= end || toks_[p].kind != Tok::Ident || toks_[p].sym != psym
+                || toks_[p + 1].kind != Tok::Dot || toks_[p + 2].kind != Tok::Ident
+                || toks_[p + 3].kind != Tok::LParen || toks_[p + 4].kind != Tok::RParen
+                || toks_[p + 5].kind != Tok::RBrace)
+                return -1;
+            u32 msym = toks_[p + 2].sym;
+            p += 6;
+            Plan::Req req;
+            req.method_sym = msym;
+            if (p < end && toks_[p].kind == Tok::Semi) {
+                req.any_ret = true;
+                ++p;
+            } else if (p < end && toks_[p].kind == Tok::Arrow) {
+                ++p;
+                if (p + 1 < end && toks_[p].kind == Tok::Ident && toks_[p].sym == sym_std
+                    && toks_[p + 1].kind == Tok::ColonColon)
+                    p += 2;
+                if (p >= end || toks_[p].kind != Tok::Ident) return -1;
+                if (toks_[p].sym == sym_conv) req.exact_same = false;
+                else if (toks_[p].sym == sym_same) req.exact_same = true;
+                else return -1;
+                ++p;
+                if (p >= end || toks_[p].kind != Tok::Lt) return -1;
+                ++p;
+                Type* rt = lookup_type_simple(p);
+                if (!rt || p >= end || toks_[p].kind != Tok::Gt) return -1;
+                ++p;
+                if (p >= end || toks_[p].kind != Tok::Semi) return -1;
+                ++p;
+                req.ret_type = rt;
+            } else {
+                return -1;
+            }
+            reqs.push_back(req);
+        }
+        if (p + 1 != end || toks_[p].kind != Tok::RBrace || reqs.empty()) return -1;
+        pl->param_const = pconst;
+        pl->reqs = std::move(reqs);
+        pl->state = 1;
+    }
+    Plan* pl = cd->method_plan;
+    if (pl->state != 1 || !t || t->cv & Type::cv_volatile || is_dependent(t)) return -1;
+    Type* base = Types::unqual(unref(t));
+    if (!base->is_class()) return 0;
+    StructDef* sd = base->sd;
+    if (!sd) return 0;
+    if (sd->lazy) complete_lazy(base);
+    if (!sd->complete || !sd->bases.empty() || sd->deleted_members) return -1;
+    for (const Plan::Req& r : pl->reqs) {
+        lazy_named(sd, r.method_sym);
+        for (const TemplateDef* mt : sd->member_templates)
+            if (mt->name == r.method_sym) return -1;
+        for (const Field& fl : sd->fields)
+            if (fl.name == r.method_sym) return -1;
+        Func* found = nullptr;
+        for (Func* m : sd->methods) {
+            if (m->method != r.method_sym) continue;
+            if (found) return -1;
+            found = m;
+        }
+        if (!found) return 0;
+        if (found->access != 0 || found->req_unsat || found->ineligible || found->ref_qual == 2
+            || found->ret_by_auto || !found->ty || found->ty->kind != TypeKind::Func)
+            return -1;
+        if (pl->param_const && !found->const_method && !found->is_static) return 0;
+        if (found->ty->params.size() != found->hidden) {
+            if (found->defaults.empty()) return 0;
+            return -1;
+        }
+        if (!r.any_ret) {
+            Type* rt = found->ty->base;
+            if (!rt) return -1;
+            if (r.exact_same) {
+                if (!same_type(rt, r.ret_type)) return 0;
+            } else {
+                Type* urt = Types::unqual(unref(rt));
+                Type* uwt = Types::unqual(r.ret_type);
+                if (!same_type(urt, uwt) && !(urt->is_arith() && uwt->is_arith() && !urt->is_enum && !uwt->is_enum))
+                    return -1;
+            }
+        }
+    }
+    return 1;
+}
+
 bool Parser::eval_concept(ConceptDef* cd, Vec<TArg> args) {
     if (!cd) return true;
     TemplateDef* td = cd->td;
@@ -9029,6 +9178,9 @@ bool Parser::eval_concept(ConceptDef* cd, Vec<TArg> args) {
         else *slow_slot = v;
         return v != 0;
     };
+    if (fast_single && !td->runtime) {
+        if (int mp = eval_concept_method_plan(cd, args[0].ty); mp >= 0) return store_res(u8(mp));
+    }
     if (closure_concept(td, args) == 1) return store_res(1);
     int shape = shape_concept(cd, args);
 #ifdef SHAPE_VERIFY
