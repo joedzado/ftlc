@@ -4198,6 +4198,31 @@ Expr* Parser::call_overload_set_impl(const Entry* e0, Vec<Expr*>& args, Vec<TArg
     } else {
         TemplateDef* first = static_cast<TemplateDef*>(e->p);
         name = first->name;
+        if (first->runtime && args.size() == 1 && !decltype_depth_) {
+            static const u32 sym_move = interner().intern("move");
+            static const u32 sym_fwd = interner().intern("forward");
+            if (first->ns && interner().name(nss_[first->ns].sym) == "std") {
+                if (!explicit_args && first->name == sym_move) {
+                    Expr* a = args[0];
+                    Type* base = unref(a->ty);
+                    if (base->kind != TypeKind::Func && base->kind != TypeKind::Array) {
+                        a->xvalue = true;
+                        comma_last(a)->xvalue = true;
+                        return a;
+                    }
+                } else if (explicit_args && explicit_args->size() == 1 && first->name == sym_fwd) {
+                    Type* T = (*explicit_args)[0].ty;
+                    Expr* a = args[0];
+                    if (T && T->kind != TypeKind::Func && T->kind != TypeKind::Array
+                        && same_type(Types::unqual(unref(T)), Types::unqual(unref(a->ty)))) {
+                        bool xv = T->kind != TypeKind::Ref || T->rref;
+                        a->xvalue = xv;
+                        comma_last(a)->xvalue = xv;
+                        return a;
+                    }
+                }
+            }
+        }
         if (!ns_used_lib_at_.empty() && !e->rt && e->ns && ns_used_lib_at_.contains(u64(e->ns) << 32 | name))
             add_used_lib_cands(name, args, explicit_args, cands);
         u32 at = two_phase_at(e, args, explicit_args ? nullptr : first->plain, first, cands.size(), callee.line ? callee : loc);
@@ -5683,6 +5708,10 @@ bool Parser::lacks_conversions(Type* cls) {
 }
 
 Expr* Parser::user_conversion(Expr* e, Type* to, bool direct) {
+    if (direct && to->kind == TypeKind::Bool && e->ty->is_struct() && e->ty->sd->tmpl
+        && e->ty->sd->tmpl->vocab_kind == 1 && e->ty->sd->complete && !e->ty->sd->fields.empty()) {
+        return member(e, 0, bool_type);
+    }
     if (to->cv && (to->is_enum || to->is_scalar())) to = Types::unqual(to);
     Func* best = unambiguous_conversion(e, to, direct);
     if (best) check_func_access(e->ty, best, e->loc);

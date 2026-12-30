@@ -2975,6 +2975,14 @@ Expr* Parser::pin_address(Expr*& e, SrcLoc loc) {
 Expr* Parser::deref(Expr* e, SrcLoc loc) {
     if (in_pattern_ && (reads_dependent(e) || unref(e->ty)->kind == TypeKind::Dep || unref(e->ty)->kind == TypeKind::TParam))
         return dependent_value_ref(loc);
+    if (cxx() && e->ty->is_struct() && e->ty->sd->tmpl && e->ty->sd->tmpl->vocab_kind == 1
+        && e->ty->sd->complete && e->ty->sd->fields.size() == 3) {
+        const Field& fv = e->ty->sd->fields[2];
+        Type* rty = obj_const(e) ? Types::qual(fv.ty, Type::cv_const) : fv.ty;
+        Expr* m = member(e, fv.offset, rty);
+        if (is_rvalue(e)) m->xvalue = true;
+        return m;
+    }
     if (cxx() && (e->ty->is_struct() || e->ty->is_enum))
         if (Expr* u = user_operator("operator*", {e}, loc)) return u;
     if (cxx() && e->ty->is_struct()) e = pointer_conversion(e, loc);
@@ -3052,6 +3060,13 @@ Expr* Parser::index(Expr* base, Expr* idx, SrcLoc loc) {
         || (is_vector_like(base->ty) && !base->ty->sd->fields.empty() && base->ty->sd->fields[0].ty->kind == TypeKind::Array))
         return index(vec_lanes(base), idx, loc);
     if (cxx() && base->ty->is_class()) {
+        if (base->ty->sd->tmpl && base->ty->sd->tmpl->vocab_kind == 3 && base->ty->sd->complete
+            && base->ty->sd->fields.size() == 1 && !sanitize.checks
+            && (idx->ty->is_integer() || idx->ty->is_enum)) {
+            Type* aty = base->ty->sd->fields[0].ty;
+            if (obj_const(base)) aty = Types::array(Types::qual(aty->base, Type::cv_const), usize(aty->count));
+            return index(member(base, 0, aty), idx, loc);
+        }
         if (Expr* u = user_operator("operator[]", {base, idx}, loc)) return u;
         if (Expr* lb = lib_subobject(base)) return index(lb, idx, loc);
         if (Expr* pc = pointer_conversion(base, loc); !pc->ty->is_class())

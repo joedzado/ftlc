@@ -444,9 +444,19 @@ class FullUnroller {
         compute_rpo(f_);
         compute_dominators(f_);
         if (nested_cap_) compute_loop_depth(f_);
-        for (Block* h : Vec<Block*>(f_.blocks))
-            if (int r = try_loop(h)) return r;
-        return 0;
+        int res = 0;
+        for (Block* h : Vec<Block*>(f_.blocks)) {
+            if (h->insts.empty() || h->rpo < 0) continue;
+            if (int r = try_loop(h)) {
+                if (r == 2) {
+                    remove_unreachable(f_);
+                    return 2;
+                }
+                res = 1;
+            }
+        }
+        if (res) remove_unreachable(f_);
+        return res;
     }
 
     static bool local_addr(const Inst* a, int depth = 0) {
@@ -1091,6 +1101,7 @@ class FullUnroller {
 
     int try_loop(Block* h) {
         if (h->preds.size() != 2) return 0;
+        if (h->preds[0]->rpo < 0 || h->preds[1]->rpo < 0) return 0;
         if (h->preds[0]->rpo < h->rpo && h->preds[1]->rpo < h->rpo) return 0;
         Counted c;
         if (nested_cap_ && h->loop_depth < 2) return 0;
@@ -1337,7 +1348,6 @@ class FullUnroller {
             x->succs.clear();
             x->truncate(0);
         }
-        remove_unreachable(f_);
         return inner.empty() ? 1 : 2;
     }
 };
@@ -1464,7 +1474,8 @@ static bool addressed_every_trip(Function& f, const Vec<u8>& in, Block* latch, c
     return false;
 }
 static Inst* exit_test(Function& f, const Vec<u8>& in, Inst* iv, Inst* next, Block* latch, Block* h, i64 c,
-                       const Vec<CounterProduct>& products, Vec<Pair<Inst*, usize>>& outside) {
+                       const Vec<CounterProduct>& products, Vec<Pair<Inst*, usize>>& outside,
+                       const Vec<Vec<Pair<Inst*, usize>>>* iv_uses = nullptr) {
     Inst* t = latch->insts.back();
     i64 step = next->ops[1]->imm;
     if (iv->ty != Ty::I64 || step < 1 || step > (1 << 16) || c <= 0 || t->op != Op::CondBr || latch->succs[0] != h)
@@ -1491,33 +1502,59 @@ static Inst* exit_test(Function& f, const Vec<u8>& in, Inst* iv, Inst* next, Blo
                                || max(s0, n - 1) > (INT64_MAX / 4) / c - step)
         return nullptr;
     outside.clear();
+    auto check_use = [&](Inst* i, usize j, const Inst* o) -> bool {
+        if (!in[i->block->id]) {
+            outside.push_back({i, j});
+            return true;
+        }
+        bool product = false;
+        for (const CounterProduct& q : products) product |= q.mul == i || q.mul->ops[0] == i;
+        return product || i == (o == iv ? next : cmp) || i == iv;
+    };
+    if (iv_uses) {
+        for (const Inst* target : {iv, next}) {
+            if (usize(target->id) >= iv_uses->size()) continue;
+            for (auto [i, j] : (*iv_uses)[usize(target->id)]) {
+                if (j < i->ops.size() && i->ops[j] == target && !check_use(i, j, target)) return nullptr;
+            }
+        }
+        return cmp;
+    }
     for (Block* b : f.blocks)
         for (Inst* i : b->insts)
             for (usize j = 0; j < i->ops.size(); ++j) {
                 const Inst* o = i->ops[j];
                 if (o != iv && o != next) continue;
-                if (!in[b->id]) {
-                    outside.push_back({i, j});
-                    continue;
-                }
-                bool product = false;
-                for (const CounterProduct& q : products) product |= q.mul == i || q.mul->ops[0] == i;
-                if (!product && i != (o == iv ? next : cmp) && i != iv) return nullptr;
+                if (!check_use(i, j, o)) return nullptr;
             }
     return cmp;
 }
 bool reduce_counter_products(Function& f) {
     Vec<u8> wanted;
+    Vec<u8> tracked;
     i64 k = 0;
     for (Inst* m : insts_of(f))
         if ((m->op == Op::Mul || m->op == Op::Shl) && counter_scale(m))
             if (const Inst* x = scaled_phi(m, k); x && x->ops.size() == 2)
                 for (const Inst* o : x->ops)
                     if (o->op == Op::Add && o->ops[0] == x && o->ops[1]->is_const()) {
-                        if (wanted.empty()) wanted.assign(usize(f.next_id), 0);
+                        if (wanted.empty()) {
+                            wanted.assign(usize(f.next_id), 0);
+                            tracked.assign(usize(f.next_id), 0);
+                        }
                         wanted[x->id] = 1;
+                        tracked[x->id] = 1;
+                        tracked[o->id] = 1;
                     }
     if (wanted.empty()) return false;
+    Vec<Vec<Pair<Inst*, usize>>> iv_uses(tracked.size());
+    for (Block* b : f.blocks)
+        for (Inst* i : b->insts)
+            for (usize j = 0; j < i->ops.size(); ++j) {
+                const Inst* o = i->ops[j];
+                if (usize(o->id) < tracked.size() && tracked[o->id])
+                    iv_uses[usize(o->id)].push_back({i, j});
+            }
     compute_rpo(f);
     compute_dominators(f);
     Vec<Inst*> repl;
@@ -1563,7 +1600,7 @@ bool reduce_counter_products(Function& f) {
                 if (products.empty()) break;
                 auto times_c = [&](i64 v) { return i64(u64(v) * u64(c)); };
                 Inst* start = iv->ops[1 - back];
-                Inst* test = round == 0 ? exit_test(f, in, iv, next, latch, h, c, products, outside) : nullptr;
+                Inst* test = round == 0 ? exit_test(f, in, iv, next, latch, h, c, products, outside, &iv_uses) : nullptr;
                 if (c & (c - 1) && products.size() < 2 && !test) break;
                 if (!test && !innermost) break;
                 Inst* init = nullptr;
