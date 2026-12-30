@@ -303,6 +303,9 @@ struct TemplateDef : TemplateDecl {
         TypeExpr alias_ty;
     };
     TraitBlueprint* blueprint = nullptr;
+    Vec<LazyMembers::Decl> cached_lazy_decls;
+    bool vocab_checked = false;
+    u8 vocab_kind = 0; // 1=optional, 2=pair, 3=array
     LazyStringMap<Type*> class_inst;
     bool program_spec = false;
     mutable u8 may_fail = 0;
@@ -1310,6 +1313,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void instance_body(TemplateDef* td, TemplateDef* ps, Type* st);
     TemplateDef::TraitBlueprint* get_trait_blueprint(TemplateDef* td, TemplateDef* body_td);
     bool try_apply_trait_blueprint(TemplateDef* td, TemplateDef* body_td, Type* st);
+    bool try_apply_vocab_blueprint(TemplateDef* td, TemplateDef* ps, Type* st);
     void define_nested_class(Type* inst, TemplateDef* def);
     [[gnu::noinline]] bool member_enum_def(TemplateDef* td);
     [[gnu::noinline]] void class_arg_narrowing(Expr* c, i64 x, Type* it);

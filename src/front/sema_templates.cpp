@@ -6841,10 +6841,290 @@ bool Parser::try_apply_trait_blueprint(TemplateDef* td, TemplateDef* body_td, Ty
     return true;
 }
 
+bool Parser::try_apply_vocab_blueprint(TemplateDef* td, TemplateDef* ps, Type* st) {
+    if (!td->runtime || ps || td->owner || td->cached_lazy_decls.empty()) return false;
+    if (!td->vocab_checked) {
+        td->vocab_checked = true;
+        StringView nm = interner().name(td->name);
+        if (nm == "optional" && td->params.size() == 1) td->vocab_kind = 1;
+        else if (nm == "pair" && td->params.size() == 2) td->vocab_kind = 2;
+        else if (nm == "array" && td->params.size() == 2) td->vocab_kind = 3;
+    }
+    if (!td->vocab_kind) return false;
+    StructDef* sd = st->sd;
+    SrcLoc loc{};
+    auto attach_lazy = [&](u32 skip1, u32 skip2) {
+        sd->lazy_members = arena().make<LazyMembers>();
+        sd->lazy_members->cls = st;
+        sd->lazy_members->decls.reserve(td->cached_lazy_decls.size());
+        for (const auto& d : td->cached_lazy_decls) {
+            if (d.name == skip1 || d.name == skip2) continue;
+            LazyMembers::Decl copy = d;
+            copy.declared = false;
+            sd->lazy_members->decls.push_back(copy);
+            ++sd->lazy_members->undeclared;
+            sd->lazy_members->has_tmpl |= copy.tmpl;
+        }
+    };
+    auto finish_fn = [&](Func* f, Vec<Var*>& params, Vec<Stmt*> stmts, bool is_ctor, bool is_expl) {
+        f->runtime = true;
+        f->declared_inline = true;
+        f->is_noexcept = true;
+        f->noexcept_false = false;
+        f->is_ctor = is_ctor;
+        f->is_explicit = is_expl;
+        f->params = params;
+        f->locals = params;
+        Stmt* blk = mk_stmt(StmtKind::Block, loc);
+        blk->list() = std::move(stmts);
+        f->body = blk;
+    };
+    auto self_deref = [&](Var* self) {
+        return un(ExprKind::Deref, st, var_ref(self, loc));
+    };
+
+    if (td->vocab_kind == 3) { // std::array<T, N>
+        if (sd->bindings.size() != 2) return false;
+        Type* T = sd->bindings[0].second.ty;
+        i64 N = sd->bindings[1].second.value;
+        if (!T || sd->bindings[1].second.ty || N <= 0) return false;
+        if (T->kind == TypeKind::Ref || T->kind == TypeKind::Void || T->pack || is_dependent(T)) return false;
+        if (T->is_struct() && T->sd && T->sd->lazy) complete_lazy(T);
+        if (!T->size || !T->align) return false;
+        static const u32 sym_e = interner().intern("__a");
+        static const u32 sym_vt = interner().intern("value_type");
+        static const u32 sym_st = interner().intern("size_type");
+        static const u32 sym_dt = interner().intern("difference_type");
+        static const u32 sym_ref = interner().intern("reference");
+        static const u32 sym_cref = interner().intern("const_reference");
+        static const u32 sym_ptr = interner().intern("pointer");
+        static const u32 sym_cptr = interner().intern("const_pointer");
+        static const u32 sym_it = interner().intern("iterator");
+        static const u32 sym_cit = interner().intern("const_iterator");
+        static const u32 sym_sub = interner().intern("operator[]");
+        Type* arr_ty = Types::array(T, usize(N));
+        st->align = T->align;
+        st->size = arr_ty->size;
+        sd->dsize = sd->nvsize = st->size;
+        sd->fields.push_back(Field(sym_e, arr_ty, 0));
+        Type* cT = Types::qual(T, Type::cv_const);
+        sd->nested.push_back({sym_vt, T});
+        sd->nested.push_back({sym_st, ulong_type});
+        sd->nested.push_back({sym_dt, long_type});
+        sd->nested.push_back({sym_ref, Types::ref(T)});
+        sd->nested.push_back({sym_cref, Types::ref(cT)});
+        sd->nested.push_back({sym_ptr, ptr(T)});
+        sd->nested.push_back({sym_cptr, ptr(cT)});
+        sd->nested.push_back({sym_it, ptr(T)});
+        sd->nested.push_back({sym_cit, ptr(cT)});
+        sd->complete = true;
+        sd->pod_layout = trivial_copy_type(T) && trivially_destructible(T);
+        sd->settled = true;
+        attach_lazy(0, 0);
+        return true;
+    }
+
+    if (td->vocab_kind == 2) { // std::pair<A, B>
+        if (sd->bindings.size() != 2) return false;
+        Type* A = sd->bindings[0].second.ty;
+        Type* B = sd->bindings[1].second.ty;
+        if (!A || !B || A->pack || B->pack || is_dependent(A) || is_dependent(B)) return false;
+        if (A->kind == TypeKind::Ref || B->kind == TypeKind::Ref || A->kind == TypeKind::Array || B->kind == TypeKind::Array
+            || A->kind == TypeKind::Void || B->kind == TypeKind::Void || A->cv || B->cv) return false;
+        if (A->is_struct() && A->sd && A->sd->lazy) complete_lazy(A);
+        if (B->is_struct() && B->sd && B->sd->lazy) complete_lazy(B);
+        if (!A->size || !B->size || !A->align || !B->align) return false;
+        if (!trivial_copy_type(A) || !trivially_destructible(A) || !trivial_copy_type(B) || !trivially_destructible(B))
+            return false;
+        if (!trait_value("is_trivially_default_constructible", {A}) || !trait_value("is_trivially_default_constructible", {B}))
+            return false;
+        static const u32 sym_first = interner().intern("first");
+        static const u32 sym_second = interner().intern("second");
+        static const u32 sym_ft = interner().intern("first_type");
+        static const u32 sym_st2 = interner().intern("second_type");
+        static const u32 sym_ps = interner().intern("__ftl_pair_self");
+        static const u32 sym_ms = interner().intern("__ftl_member_swap");
+        u32 off_b = (A->size + B->align - 1) & ~(B->align - 1);
+        st->align = max(A->align, B->align);
+        st->size = (off_b + B->size + st->align - 1) & ~(st->align - 1);
+        sd->dsize = sd->nvsize = st->size;
+        sd->fields.push_back(Field(sym_first, A, 0));
+        sd->fields.push_back(Field(sym_second, B, off_b));
+        sd->nested.push_back({sym_ft, A});
+        sd->nested.push_back({sym_st2, B});
+        sd->nested.push_back({sym_ps, st});
+        sd->nested.push_back({sym_ms, void_type});
+        sd->complete = true;
+        sd->pod_layout = true;
+        sd->settled = true;
+        // pair() noexcept
+        {
+            Type* fty = func(void_type, {}, false);
+            Vec<Var*> params;
+            Func* f = make_method(st, sd->name, fty, params, false);
+            Stmt* s1 = mk_stmt(StmtKind::Expr, loc);
+            s1->expr = bin(ExprKind::Assign, A, member(self_deref(params[0]), 0, A), mk(ExprKind::InitList, A, loc));
+            Stmt* s2 = mk_stmt(StmtKind::Expr, loc);
+            s2->expr = bin(ExprKind::Assign, B, member(self_deref(params[0]), off_b, B), mk(ExprKind::InitList, B, loc));
+            finish_fn(f, params, {s1, s2}, true, false);
+        }
+        // pair(const A& a, const B& b) noexcept
+        {
+            Type* cAr = Types::ref(Types::qual(A, Type::cv_const));
+            Type* cBr = Types::ref(Types::qual(B, Type::cv_const));
+            Type* fty = func(void_type, {cAr, cBr}, false);
+            Var* va = new_var(interner().intern("a"), cAr);
+            Var* vb = new_var(interner().intern("b"), cBr);
+            Vec<Var*> params{va, vb};
+            Func* f = make_method(st, sd->name, fty, params, false);
+            Stmt* s1 = mk_stmt(StmtKind::Expr, loc);
+            s1->expr = bin(ExprKind::Assign, A, member(self_deref(params[0]), 0, A), var_ref(va, loc));
+            Stmt* s2 = mk_stmt(StmtKind::Expr, loc);
+            s2->expr = bin(ExprKind::Assign, B, member(self_deref(params[0]), off_b, B), var_ref(vb, loc));
+            finish_fn(f, params, {s1, s2}, true, false);
+        }
+        attach_lazy(0, 0);
+        return true;
+    }
+
+    if (td->vocab_kind == 1) { // std::optional<T>
+        if (sd->bindings.size() != 1) return false;
+        Type* T = sd->bindings[0].second.ty;
+        if (!T || T->pack || is_dependent(T)) return false;
+        if (T->kind == TypeKind::Ref || T->kind == TypeKind::Array || T->kind == TypeKind::Void || T->cv || T == bool_type)
+            return false;
+        if (T->is_struct() && T->sd && T->sd->lazy) complete_lazy(T);
+        if (!T->size || !T->align) return false;
+        if (T->is_struct() && T->sd) {
+            StringView tn = interner().name(T->sd->name);
+            if (tn == "nullopt_t" || tn == "in_place_t") return false;
+        }
+        if (!trivial_copy_type(T) || !trivially_destructible(T)) return false;
+        static const u32 sym_has = interner().intern("__has");
+        static const u32 sym_none = interner().intern("__none");
+        static const u32 sym_v = interner().intern("__v");
+        static const u32 sym_vt = interner().intern("value_type");
+        static const u32 sym_reloc = interner().intern("__ftl_relocatable");
+        static const u32 sym_ms = interner().intern("__ftl_member_swap");
+        static const u32 sym_hv = interner().intern("has_value");
+        static const u32 sym_deref = interner().intern("operator*");
+        static const u32 sym_conv = interner().intern("operator " + Types::str(bool_type));
+        static const u32 sym_nullopt_t = interner().intern("nullopt_t");
+        Type* nullopt_ty = nullptr;
+        if (const Entry* ne = lookup_in(td->ns, sym_nullopt_t); ne && ne->kind == EntryKind::Type)
+            nullopt_ty = static_cast<Type*>(ne->p);
+        u32 voff = max<u32>(1, T->align);
+        st->align = max<u32>(1, T->align);
+        st->size = (voff + T->size + st->align - 1) & ~(st->align - 1);
+        sd->dsize = sd->nvsize = st->size;
+        sd->declared_as_class = true;
+        sd->fields.push_back(Field(sym_has, bool_type, 0));
+        Field fn(sym_none, char_type, voff);
+        fn.variant = fn.in_union = true;
+        sd->fields.push_back(fn);
+        Field fv(sym_v, T, voff);
+        fv.variant = fv.in_union = true;
+        sd->fields.push_back(fv);
+        sd->nested.push_back({sym_vt, T});
+        sd->nested.push_back({sym_reloc, void_type});
+        sd->nested.push_back({sym_ms, void_type});
+        sd->complete = true;
+        sd->pod_layout = false;
+        sd->settled = true;
+        Type* cT = Types::qual(T, Type::cv_const);
+        Type* cTr = Types::ref(cT);
+        // optional() noexcept
+        {
+            Type* fty = func(void_type, {}, false);
+            Vec<Var*> params;
+            Func* f = make_method(st, sd->name, fty, params, false);
+            Stmt* s = mk_stmt(StmtKind::Expr, loc);
+            s->expr = bin(ExprKind::Assign, bool_type, member(self_deref(params[0]), 0, bool_type), int_lit(0, bool_type, loc));
+            finish_fn(f, params, {s}, true, false);
+        }
+        // optional(nullopt_t) noexcept
+        if (nullopt_ty) {
+            Type* fty = func(void_type, {nullopt_ty}, false);
+            Var* vn = new_var(interner().intern("n"), nullopt_ty);
+            Vec<Var*> params{vn};
+            Func* f = make_method(st, sd->name, fty, params, false);
+            Stmt* s = mk_stmt(StmtKind::Expr, loc);
+            s->expr = bin(ExprKind::Assign, bool_type, member(self_deref(params[0]), 0, bool_type), int_lit(0, bool_type, loc));
+            finish_fn(f, params, {s}, true, false);
+        }
+        // optional(const T& v) noexcept
+        {
+            Type* fty = func(void_type, {cTr}, false);
+            Var* vv = new_var(interner().intern("v"), cTr);
+            Vec<Var*> params{vv};
+            Func* f = make_method(st, sd->name, fty, params, false);
+            Stmt* s1 = mk_stmt(StmtKind::Expr, loc);
+            s1->expr = bin(ExprKind::Assign, bool_type, member(self_deref(params[0]), 0, bool_type), int_lit(1, bool_type, loc));
+            Stmt* s2 = mk_stmt(StmtKind::Expr, loc);
+            s2->expr = bin(ExprKind::Assign, T, member(self_deref(params[0]), voff, T), var_ref(vv, loc));
+            finish_fn(f, params, {s1, s2}, true, false);
+        }
+        // optional& operator=(nullopt_t) noexcept
+        if (nullopt_ty) {
+            Type* ret = Types::ref(st);
+            Type* fty = func(ret, {nullopt_ty}, false);
+            Var* vn = new_var(interner().intern("n"), nullopt_ty);
+            Vec<Var*> params{vn};
+            Func* f = make_method(st, S_assign, fty, params, false);
+            Stmt* s1 = mk_stmt(StmtKind::Expr, loc);
+            s1->expr = bin(ExprKind::Assign, bool_type, member(self_deref(params[0]), 0, bool_type), int_lit(0, bool_type, loc));
+            Stmt* s2 = mk_stmt(StmtKind::Return, loc);
+            s2->expr = var_ref(params[0], loc);
+            s2->expr->ty = ret;
+            finish_fn(f, params, {s1, s2}, false, false);
+        }
+        // optional& operator=(const T& v) noexcept
+        {
+            Type* ret = Types::ref(st);
+            Type* fty = func(ret, {cTr}, false);
+            Var* vv = new_var(interner().intern("v"), cTr);
+            Vec<Var*> params{vv};
+            Func* f = make_method(st, S_assign, fty, params, false);
+            Stmt* s1 = mk_stmt(StmtKind::Expr, loc);
+            s1->expr = bin(ExprKind::Assign, T, member(self_deref(params[0]), voff, T), var_ref(vv, loc));
+            Stmt* s2 = mk_stmt(StmtKind::Expr, loc);
+            s2->expr = bin(ExprKind::Assign, bool_type, member(self_deref(params[0]), 0, bool_type), int_lit(1, bool_type, loc));
+            Stmt* s3 = mk_stmt(StmtKind::Return, loc);
+            s3->expr = var_ref(params[0], loc);
+            s3->expr->ty = ret;
+            finish_fn(f, params, {s1, s2, s3}, false, false);
+        }
+        // explicit operator bool() const noexcept
+        {
+            Type* fty = func(bool_type, {}, false);
+            fty->fn_const = true;
+            Vec<Var*> params;
+            Func* f = make_method(st, sym_conv, fty, params, false);
+            Stmt* s = mk_stmt(StmtKind::Return, loc);
+            s->expr = member(self_deref(params[0]), 0, bool_type);
+            finish_fn(f, params, {s}, false, true);
+        }
+        // bool has_value() const noexcept
+        {
+            Type* fty = func(bool_type, {}, false);
+            fty->fn_const = true;
+            Vec<Var*> params;
+            Func* f = make_method(st, sym_hv, fty, params, false);
+            Stmt* s = mk_stmt(StmtKind::Return, loc);
+            s->expr = member(self_deref(params[0]), 0, bool_type);
+            finish_fn(f, params, {s}, false, false);
+        }
+        attach_lazy(sym_hv, 0);
+        return true;
+    }
+    return false;
+}
+
 void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     StructDef* sd = st->sd;
     TemplateDef* body_td = ps ? ps : td;
     if (!td->owner && td->members.empty() && try_apply_trait_blueprint(td, body_td, st)) return;
+    if (try_apply_vocab_blueprint(td, ps, st)) return;
     SavedState s = enter_template(td->ns);
     cur_class_ = nullptr;
     this_var_ = nullptr;
@@ -6878,6 +7158,9 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     in_pattern_ = false;
     if (!ps) packed_body_ = toks_[td->pos].suffix, instantiating_.push_back(sd);
     class_body(st, sd->name);
+    if (td->runtime && !ps && !td->owner && sd->lazy_members && td->cached_lazy_decls.empty()
+        && !sd->lazy_members->decls.empty())
+        td->cached_lazy_decls = sd->lazy_members->decls;
     if (!td->runtime && user_lazy_members && body_td->lazy_marked < 0 && sd->lazy_members)
         body_td->lazy_marked = sd->lazy_members->decls.empty() ? 0 : 1;
     if (!ps) instantiating_.pop_back();
