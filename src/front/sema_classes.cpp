@@ -188,6 +188,15 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
     usize var_init = td->var_init;
     TemplateDef* ooc = var_init ? nullptr : member_var_template_ooc(td, &var_init);
     Vec<TArg> targs = template_args(td, parse_template_arg_list(td));
+    if (var_init && !in_pattern_ && !td->owner && !vtmpl_any_pending_ && !verify_memos()
+        && targs.size() <= 2 && (targs.empty() || targs[0].ty) && (targs.size() < 2 || targs[1].ty)
+        && !any_dependent(targs)) {
+        FastVtmplKey fk{td, targs.size() > 0 ? targs[0].ty : nullptr, targs.size() > 1 ? targs[1].ty : nullptr};
+        if (auto it = var_tmpl_fast_.find(fk); it != var_tmpl_fast_.end()) {
+            vtmpl_const_key_ = it->second.key;
+            return vtmpl_const_expr_ = int_lit(it->second.val, it->second.ty, loc);
+        }
+    }
     if (!var_init && (in_runtime() || !td->owner || !td->owner->is_struct() || any_dependent(targs)))
         fatal(loc, "static member variable template '{}' is used before its definition",
               String(interner().name(td->name)));
@@ -553,7 +562,14 @@ parse_init:
     bool known = (memo || (deduced && is_const && !any_dep && !in_pattern_ && r->ty->is_integer() && !r->ty->is_enum))
         && const_eval(r, &v);
     if (memo_hit && (!known || v != memo_was)) fatal(loc, "internal: variable template memo disagrees");
-    if (known && memo) var_tmpl_values_[memo_key] = v;
+    if (known && memo) {
+        var_tmpl_values_[memo_key] = v;
+        if (!primary->owner && !vtmpl_any_pending_ && targs.size() <= 2
+            && (targs.empty() || targs[0].ty) && (targs.size() < 2 || targs[1].ty)) {
+            FastVtmplKey fk{primary, targs.size() > 0 ? targs[0].ty : nullptr, targs.size() > 1 ? targs[1].ty : nullptr};
+            var_tmpl_fast_.try_emplace(fk, FastVtmplVal{vt, v, memo_key});
+        }
+    }
     else if (known && memo_auto) var_tmpl_autos_[tkey("")] = {r->ty, v};
     else if (memo && !lib && !unevaluated()) constexpr_failed(primary->name, loc);
     if (known && is_const && r->ty->is_integer() && r->kind != ExprKind::Int) r = int_lit(v, r->ty, loc);

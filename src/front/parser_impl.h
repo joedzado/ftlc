@@ -2629,6 +2629,26 @@ class Parser : TokenCursor, ParseState, SoftState {
         }
         return false;
     }
+    struct FastVtmplKey {
+        const TemplateDef* td;
+        const Type* a;
+        const Type* b;
+        bool operator==(const FastVtmplKey& o) const = default;
+    };
+    struct FastVtmplHash {
+        usize operator()(const FastVtmplKey& k) const {
+            u64 h = reinterpret_cast<uptr>(k.td) * 0x9e3779b97f4a7c15ULL;
+            h ^= reinterpret_cast<uptr>(k.a) * 0xbf58476d1ce4e5b9ULL;
+            h ^= reinterpret_cast<uptr>(k.b) * 0x94d049bb133111ebULL;
+            return usize(h ^ (h >> 32));
+        }
+    };
+    struct FastVtmplVal {
+        Type* ty;
+        i64 val;
+        String key;
+    };
+    UnorderedMap<FastVtmplKey, FastVtmplVal, FastVtmplHash> var_tmpl_fast_;
     UnorderedMap<String, i64> var_tmpl_values_;
     UnorderedMap<String, Pair<Type*, i64>> var_tmpl_autos_;
     UnorderedMap<String, Var*> var_tmpl_objects_;
