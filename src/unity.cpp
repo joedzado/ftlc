@@ -10,6 +10,7 @@
 #include "front/preprocess.cpp"
 #include "front/lexer.cpp"
 #include "front/libimage.cpp"
+#include "front/hdrimage.cpp"
 #include "front/types.cpp"
 #include "arch/x64/att_asm.cpp"
 #include "plugin/derive.cpp"
