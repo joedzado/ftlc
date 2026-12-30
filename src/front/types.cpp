@@ -4,12 +4,21 @@
 #include "front/ast.h"
 #include "front/lexer.h"
 
+#include <atomic>
+#include <mutex>
+
 namespace Ftl {
+
+static std::mutex ast_chunks_mu;
+static Vec<Pair<void*, usize>> all_ast_chunks;
 
 void* AstArena::refill(usize size, usize align) {
     usize chunk = size + align > arena_chunk_size ? size + align : arena_chunk_size;
     void* m = new_arena_chunk(chunk);
-    chunks.push_back({m, chunk});
+    {
+        std::lock_guard lk(ast_chunks_mu);
+        all_ast_chunks.push_back({m, chunk});
+    }
     cur = reinterpret_cast<usize>(m);
     end = cur + chunk;
     usize p = (cur + align - 1) & ~(align - 1);
@@ -17,7 +26,9 @@ void* AstArena::refill(usize size, usize align) {
     return reinterpret_cast<void*>(p);
 }
 void release_ast() {
-    for (auto [m, n] : ast_arena.chunks) release_arena_chunk(m, n);
+    std::lock_guard lk(ast_chunks_mu);
+    for (auto [m, n] : all_ast_chunks) release_arena_chunk(m, n);
+    all_ast_chunks.clear();
     ast_arena = AstArena{};
 }
 Vec<Expr*>* Expr::copy_list(const Vec<Expr*>& v) { return new (ast_alloc(sizeof(Vec<Expr*>), alignof(Vec<Expr*>))) Vec<Expr*>(v); }
@@ -240,12 +251,27 @@ void init() {
     float32x_type->alt = 3;
 }
 
+struct TypesSpinLock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    void lock() {
+        while (flag.test_and_set(std::memory_order_acquire)) {}
+    }
+    void unlock() { flag.clear(std::memory_order_release); }
+};
+static TypesSpinLock types_lock;
+
 Type* ptr(Type* base) {
-    if (base->ptr_cache) return base->ptr_cache;
+    if (Type* p = __atomic_load_n(&base->ptr_cache, __ATOMIC_ACQUIRE)) return p;
+    types_lock.lock();
+    if (Type* p = base->ptr_cache) {
+        types_lock.unlock();
+        return p;
+    }
     Type* t = basic(TypeKind::Ptr, target_ptr_size);
     t->base = unqual(base);
     t->pcv = base->cv;
-    base->ptr_cache = t;
+    __atomic_store_n(&base->ptr_cache, t, __ATOMIC_RELEASE);
+    types_lock.unlock();
     return t;
 }
 
@@ -270,8 +296,11 @@ static Vec<Type*>& open_arrays() {
     return open;
 }
 static void note_if_open(Type* a) {
-    if (!a->base->size && a->count > 0 && (a->base->is_struct() || a->base->kind == TypeKind::Array))
+    if (!a->base->size && a->count > 0 && (a->base->is_struct() || a->base->kind == TypeKind::Array)) {
+        types_lock.lock();
         open_arrays().push_back(a);
+        types_lock.unlock();
+    }
 }
 Type* qual(Type* t, u8 cv) {
     if (!cv || (t->cv & cv) == cv || t->kind == TypeKind::Ref || t->kind == TypeKind::Func) return t;
@@ -288,15 +317,22 @@ Type* qual(Type* t, u8 cv) {
     }
     Type* u = unqual(t);
     cv |= t->cv;
-    for (Type* q = u->quals; q; q = q->quals)
+    for (Type* q = __atomic_load_n(&u->quals, __ATOMIC_ACQUIRE); q; q = q->quals)
         if (q->cv == cv) return q;
+    types_lock.lock();
+    for (Type* q = u->quals; q; q = q->quals)
+        if (q->cv == cv) {
+            types_lock.unlock();
+            return q;
+        }
     Type* q = arena().make<Type>();
     *q = *u;
     q->ptr_cache = nullptr;
     q->cv = cv;
     q->unq = u;
     q->quals = u->quals;
-    u->quals = q;
+    __atomic_store_n(&u->quals, q, __ATOMIC_RELEASE);
+    types_lock.unlock();
     return q;
 }
 

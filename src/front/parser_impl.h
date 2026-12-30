@@ -1358,6 +1358,15 @@ class Parser : TokenCursor, ParseState, SoftState {
         u32 not_noexcept = 0;
         Vec<LambdaCtx*> lambdas{};
     };
+    struct LazyWaveSlot {
+        Stmt* body = nullptr;
+        Vec<Var*> locals;
+        Vec<Func*> used_callees;
+        bool eligible = false;
+        bool bailed = false;
+    };
+    bool is_parallel_wave_eligible(const Func* f) const;
+    void try_parse_wave_worker(Func* f, LazyWaveSlot& slot) const;
     void drain_lazy();
     void materialize_lazy_batch(const Vec<Func*>& wave);
     BodyState save_body_state() {
