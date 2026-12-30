@@ -765,6 +765,9 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool link_earlier_unit_instance(Func* f);
     bool link_member_specialization(Func* f);
     Vec<u32> last_named_, earlier_named_;
+    UnorderedMap<u32, TemplateDef*> earlier_td_seen_;
+    UnorderedSet<u32> earlier_td_multi_;
+    usize earlier_inst_scan_ = 0;
     UnorderedMap<const Func*, String> func_inst_key_;
     Vec<NsInfo> nss_{NsInfo{0, 0, false, false, {}}};
     Vec<Pair<u32, u32>> block_usings_;
@@ -4172,6 +4175,8 @@ class Parser : TokenCursor, ParseState, SoftState {
         String text;
     };
     UnorderedMap<const StructDef*, MethodPrefix> method_prefixes_;
+    const StructDef* last_mp_sd_ = nullptr;
+    MethodPrefix* last_mp_ptr_ = nullptr;
     String method_name_scratch_;
     String ns_prefix(u32 n) const;
     void ns_prefix_to(u32 n, String& s) const;

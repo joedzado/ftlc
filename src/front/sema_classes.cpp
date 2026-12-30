@@ -813,7 +813,9 @@ Func* Parser::make_method(Type* cls, u32 name, Type* fty, Vec<Var*>& params, boo
     add_sret_param(fty, params);
     Func* f = arena().make<Func>();
     f->set_pack_syms(packs_of(fty));
-    MethodPrefix& mp = method_prefixes_[cls->sd];
+    MethodPrefix& mp = (last_mp_sd_ == cls->sd && last_mp_ptr_)
+        ? *last_mp_ptr_
+        : *(last_mp_sd_ = cls->sd, last_mp_ptr_ = &method_prefixes_[cls->sd]);
     if (!mp.set || mp.name != cls->sd->name || mp.ns != cls->sd->ns) {
         mp.text.clear();
         ns_prefix_to(cls->sd->ns, mp.text);
@@ -3836,31 +3838,33 @@ Type* Parser::class_body(Type* st, u32 name) {
         pop_scope();
         restore(s);
     }
-    UnorderedMap<u32, usize> last_method;
-    for (usize i = 0; i < late_nx_.size(); ++i) {
-        LateNx& l = late_nx_[i];
-        if (l.f->cls->sd != sd) continue;
-        if (l.methods && last_method.empty())
-            for (usize j = 0; j < sd->methods.size(); ++j)
-                if (!sd->methods[j]->is_ctor) last_method[sd->methods[j]->method] = j;
-        if (!l.always && !nx_names_later_member(l, sd, l.methods ? &last_method : nullptr)) {
+    if (!late_nx_.empty()) {
+        UnorderedMap<u32, usize> last_method;
+        for (usize i = 0; i < late_nx_.size(); ++i) {
+            LateNx& l = late_nx_[i];
+            if (l.f->cls->sd != sd) continue;
+            if (l.methods && last_method.empty())
+                for (usize j = 0; j < sd->methods.size(); ++j)
+                    if (!sd->methods[j]->is_ctor) last_method[sd->methods[j]->method] = j;
+            if (!l.always && !nx_names_later_member(l, sd, l.methods ? &last_method : nullptr)) {
+                late_nx_.erase(late_nx_.begin() + (i--));
+                continue;
+            }
+            SavedState s = save();
+            push_scope();
+            enter_class_scope(st);
+            cur_class_ = st;
+            declare_this(st, method_cv(l.f));
+            fn_ = global_init_func();
+            pos_ = l.at;
+            if (bool ne = true; noexcept_operand(&l.params, l.f->pack_syms(), ne)) {
+                l.f->is_noexcept = ne, l.f->noexcept_false = !ne;
+                l.f->strict_noexcept = ne && !l.f->runtime;
+            }
+            pop_scope();
+            restore(s);
             late_nx_.erase(late_nx_.begin() + (i--));
-            continue;
         }
-        SavedState s = save();
-        push_scope();
-        enter_class_scope(st);
-        cur_class_ = st;
-        declare_this(st, method_cv(l.f));
-        fn_ = global_init_func();
-        pos_ = l.at;
-        if (bool ne = true; noexcept_operand(&l.params, l.f->pack_syms(), ne)) {
-            l.f->is_noexcept = ne, l.f->noexcept_false = !ne;
-            l.f->strict_noexcept = ne && !l.f->runtime;
-        }
-        pop_scope();
-        restore(s);
-        late_nx_.erase(late_nx_.begin() + (i--));
     }
     if (verify_memos()) [[unlikely]]
         verify_deferred_nx(st, nx_first);
@@ -4072,6 +4076,26 @@ bool Parser::lazy_member_skip(StructDef* sd) {
 
 Parser::LazySkip Parser::lazy_member_scan(usize k, u32 cls) {
     LazySkip none;
+    // Lazily defer member typedefs whose RHS instantiates a template (e.g., reverse_iterator).
+    if (toks_[k].kind == Tok::KwTypedef) {
+        usize j = k + 1;
+        bool has_lt = false;
+        for (int d = 0; toks_[j].kind != Tok::Eof; ++j) {
+            Tok t = toks_[j].kind;
+            if (t == Tok::LBrace || t == Tok::RBrace || t == Tok::LazyBody) return none;
+            if (t == Tok::LParen || t == Tok::LBrack) ++d;
+            else if (t == Tok::RParen || t == Tok::RBrack) --d;
+            else if (t == Tok::Lt) has_lt = true;
+            else if (t == Tok::Semi && d == 0) break;
+        }
+        if (has_lt && toks_[j].kind == Tok::Semi && j >= k + 3 && toks_[j - 1].kind == Tok::Ident) {
+            u32 tname = toks_[j - 1].sym;
+            static const u32 sym_rev = interner().intern("reverse_iterator");
+            static const u32 sym_crev = interner().intern("const_reverse_iterator");
+            if (tname == sym_rev || tname == sym_crev) return {tname, false, j + 1};
+        }
+        return none;
+    }
     bool tmpl = toks_[k].kind == Tok::KwTemplate;
     if (tmpl) {
         if (toks_[++k].kind != Tok::Lt) return none;
@@ -4089,27 +4113,49 @@ Parser::LazySkip Parser::lazy_member_scan(usize k, u32 cls) {
         }
     }
     usize from = k;
+    u32 op_sym = 0;
     for (; toks_[k].kind != Tok::LParen; ++k) {
         Tok t = toks_[k].kind;
         if (t == Tok::Semi || t == Tok::LBrace || t == Tok::RBrace || t == Tok::Assign || t == Tok::Tilde || t == Tok::Eof
-            || t == Tok::KwTemplate || t == Tok::KwUsing || t == Tok::KwTypedef)
+            || t == Tok::KwTemplate || t == Tok::KwUsing || t == Tok::KwTypedef || t == Tok::KwConstexpr)
             return none;
         if (u32 s = toks_[k].sym; t == Tok::Ident
-            && (s == S_operator || s == S_friend || s == S_virtual || s == S_explicit || s == S_requires))
+            && (s == S_friend || s == S_virtual || s == S_explicit || s == S_requires || s == S_consteval))
             return none;
+        if (t == Tok::Ident && toks_[k].sym == S_operator) {
+            Tok o = toks_[k + 1].kind;
+            if (o == Tok::Le && toks_[k + 2].kind == Tok::Gt && toks_[k + 3].kind == Tok::LParen) {
+                op_sym = interner().intern("operator<=>"); k += 3; break;
+            }
+            return none;
+        }
     }
-    if (k == from || toks_[k - 1].kind != Tok::Ident || k - 1 == from) return none;
-    u32 name = toks_[k - 1].sym;
-    if (name == cls) return none;
+    u32 name = op_sym;
+    if (!name) {
+        if (k == from || toks_[k - 1].kind != Tok::Ident || k - 1 == from) return none;
+        name = toks_[k - 1].sym;
+        if (name == cls) return none;
+    }
     int depth = 0;
     for (; toks_[k].kind != Tok::Eof; ++k) {
         Tok t = toks_[k].kind;
         if (t == Tok::LParen || t == Tok::LBrack) ++depth;
         else if (t == Tok::RParen || t == Tok::RBrack) --depth;
         else if (depth == 0 && (t == Tok::Assign || t == Tok::Colon)) return none;
-        else if (depth == 0 && (t == Tok::Semi || t == Tok::LBrace)) break;
+        else if (depth == 0 && (t == Tok::Semi || t == Tok::LazyBody)) break;
+        else if (depth == 0 && t == Tok::LBrace) {
+            usize cl = closer(k);
+            if (toks_[cl].kind == Tok::Eof) return none;
+            // Handle `requires(...) { ... } { body }` where the first brace group is a requires-expression.
+            if (toks_[cl + 1].kind == Tok::LBrace || toks_[cl + 1].kind == Tok::LazyBody
+                || toks_[cl + 1].kind == Tok::AmpAmp || toks_[cl + 1].kind == Tok::PipePipe) {
+                k = cl;
+                continue;
+            }
+            k = cl;
+            break;
+        }
     }
-    if (toks_[k].kind == Tok::LBrace) k = closer(k);
     if (toks_[k].kind == Tok::Eof) return none;
     return {name, tmpl, k + 1};
 }

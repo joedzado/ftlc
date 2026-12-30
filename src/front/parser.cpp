@@ -2228,6 +2228,13 @@ u32 Parser::last_function_named(u32 name) {
 }
 
 bool Parser::link_earlier_unit_instance(Func* f) {
+    for (; earlier_inst_scan_ < prog_.funcs.size(); ++earlier_inst_scan_) {
+        Func* x = prog_.funcs[earlier_inst_scan_];
+        if (!x->inst_of || x->runtime) continue;
+        auto [it, fresh] = earlier_td_seen_.try_emplace(x->name, x->inst_of);
+        if (!fresh && it->second != x->inst_of) earlier_td_multi_.insert(x->name);
+    }
+    if (!earlier_td_multi_.contains(f->name)) return false;
     auto key = [&](Func* x) -> const String& {
         static const String q("?");
         if (auto it = func_inst_key_.find(x); it != func_inst_key_.end()) return it->second;
@@ -2236,14 +2243,16 @@ bool Parser::link_earlier_unit_instance(Func* f) {
         return q;
     };
     Vec<Func*> named;
-    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i])
-        named.push_back(prog_.funcs[i]);
+    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i]) {
+        Func* g = prog_.funcs[i];
+        if (g != f && g->inst_of && g->inst_of != f->inst_of && g->body && !g->runtime && same_type(g->ty, f->ty))
+            named.push_back(g);
+    }
     if (named.empty()) return false;
     reverse(named);
     String sig = Types::signature(f), fk = key(f);
     for (Func* g : named)
-        if (g != f && g->name == f->name && g->inst_of && g->inst_of != f->inst_of && g->body && !g->runtime
-            && same_type(g->ty, f->ty) && Types::signature(g) == sig && key(g) == fk) {
+        if (Types::signature(g) == sig && key(g) == fk) {
             f->link = g;
             f->lazy = nullptr;
             use(g);

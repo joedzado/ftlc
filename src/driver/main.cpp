@@ -3806,7 +3806,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     || n.starts_with("__ftl_errno_") || n.starts_with("__ftl_host_") || n.starts_with("__ftl_cxa_")
                     || n.starts_with("__ftl_guard_") || n.starts_with("__ftl_um_");
             }
-            if (n.starts_with("__builtin_") || n.starts_with("S_IS")
+            if (n.starts_with("__builtin_") || n.starts_with("S_IS") || n == "sched_yield"
                 || n.starts_with("malloc_zone_") || n.starts_with("malloc_default_")
                 || n.starts_with("malloc_create_") || n.starts_with("malloc_destroy_") || n.starts_with("malloc_set_"))
                 return false;
@@ -4010,6 +4010,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (dylibs_loaded) return;
         dylibs_loaded = true;
         dylibs.sdk_root = opt.sysroot;
+        if (opt.dylibs.empty() && !opt.sysroot.empty()) {
+            String sys_tbd = opt.sysroot + "/usr/lib/libSystem.B.tbd";
+            String err;
+            if (file_exists(sys_tbd)) dylibs.add(sys_tbd, err);
+        }
         for (const String& dp : opt.dylibs) {
             String err;
             if (!dylibs.add(dp, err)) Ftl::fatal("%s", err.c_str());
@@ -4529,7 +4534,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             ::unlink(cs.obj_path.c_str());
             if (!mod.native_objs->add_file(cs.obj_path, bytes, false, err)) Ftl::fatal("%s", err.c_str());
         }
-        if (!opt.dylibs.empty()) {
+        if (!opt.dylibs.empty() || !opt.sysroot.empty()) {
             for (const auto& obj : mod.native_objs->objects)
                 for (const auto& s : obj->symbols) {
                     if ((s.type & 0xe0u) != 0 || !s.is_undef() || !s.name.starts_with('_')) continue;
@@ -4538,10 +4543,15 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                         continue;
                     ensure_dylibs();
                     String cname = s.name.substr(1);
+                    needed.insert(cname);
                     if (const Ftl::Macos::DylibId* id = dylibs.lookup(cname, needed)) {
                         mod.obj_dylib_imports[s.name] = {id->name, cname};
                         if (s.is_weak_ref()) mod.obj_weak_imports.insert(s.name);
                         mod.dylib_versions[id->name] = {id->current_ver, id->compat_ver};
+                    } else if (cname == "sched_yield" || cname == "mmap" || cname == "munmap" || cname == "_exit"
+                               || cname == "getpid" || cname == "__error" || cname == "write"
+                               || cname.starts_with("pthread_")) {
+                        mod.obj_dylib_imports[s.name] = {"/usr/lib/libSystem.B.dylib", cname};
                     }
                 }
         }

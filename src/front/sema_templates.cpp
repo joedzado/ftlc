@@ -6314,8 +6314,11 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
         bind_params(td->def->outer->params, td->owner->sd->bindings);
     bind_template_params(sd->bindings);
     declare(td->name, EntryKind::Type, st, 0, {});
-    if (td->runtime && lazy_members_marked(ps ? ps : td)) {
-        sd->vec_members = is_hook(td->name, HookId::lib_vec_members);
+    static const bool user_lazy_members = !std::getenv("FTLC_NO_USER_LAZY_MEMBERS");
+    TemplateDef* body_td = ps ? ps : td;
+    if ((td->runtime && lazy_members_marked(body_td))
+        || (!td->runtime && user_lazy_members && body_td->lazy_marked != 0)) {
+        sd->vec_members = td->runtime && is_hook(td->name, HookId::lib_vec_members);
         sd->lazy_members = arena().make<LazyMembers>();
     }
     if (sd->lazy_members) sd->lazy_members->cls = st;
@@ -6328,6 +6331,8 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     in_pattern_ = false;
     if (!ps) packed_body_ = toks_[td->pos].suffix, instantiating_.push_back(sd);
     class_body(st, sd->name);
+    if (!td->runtime && user_lazy_members && body_td->lazy_marked < 0 && sd->lazy_members)
+        body_td->lazy_marked = sd->lazy_members->decls.empty() ? 0 : 1;
     if (!ps) instantiating_.pop_back();
     sfinae_ = sv_s;
     sfinae_fail_ = sv_f;
@@ -6761,11 +6766,11 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
                 f->strict_noexcept = fs->strict_noexcept;
                 f->access = td->access;
                 f->declared_inline = fs->is_inline;
+                f->runtime = td->runtime;
                 f->in_class = true;
                 f->constexpr_kind = fs->constexpr_kind;
                 f->lazy = arena().make<LazyBody>(fs->body_pos, params, std::move(b));
                 f->inst_depth = inst_depth;
-                func_inst_key_[f] = key;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
                 f->tmpl_inst = true;
                 f->inst_of = td;
@@ -6790,11 +6795,11 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
                 f->strict_noexcept = fs->strict_noexcept;
                 f->noexcept_false = fs->noexcept_false;
                 f->declared_inline = fs->is_inline;
+                f->runtime = td->runtime;
                 f->tmpl_inst = true;
                 f->lazy = arena().make<LazyBody>(fs->body_pos, params, std::move(b));
                 prog_.funcs.push_back(f);
                 f->inst_depth = inst_depth;
-                func_inst_key_[f] = key;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
                 f->inst_of = td;
             }
@@ -6979,7 +6984,8 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         f->lazy = arena().make<LazyBody>(pos_, params, std::move(b));
         if (td->fast_sig_state == 0 && !td->is_ctor && !td->runtime && !td->def && td->member_specs.empty()
             && !td->deleted && !xobj && !explicit_conv && !contracts_at && !f->attrs && !f->is_virtual
-            && !f->on_placeholders && toks_[pos_].kind == Tok::LBrace && td->pattern && td->pattern->kind == TypeKind::Func
+            && !f->on_placeholders && (toks_[pos_].kind == Tok::LBrace || toks_[pos_].kind == Tok::LazyBody)
+            && td->pattern && td->pattern->kind == TypeKind::Func
             && !td->pattern->variadic && td->pattern->params.size() == params.size() - (f->hidden + (is_static ? 0 : 1))) {
             usize p0 = f->hidden + (is_static ? 0 : 1);
             bool ok = !param_rare_ && can_fast_subst(ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_ ? ty->base : td->pattern->base, td);
@@ -7015,7 +7021,6 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         }
         if (td->deleted && interner().name(f->method).starts_with("operator ")) deleted_convs_.insert(f);
         f->inst_depth = inst_depth;
-        func_inst_key_[f] = key;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
         f->on_placeholders = pattern_undo.v && any_dependent(args);
         f->tmpl_inst = true;
@@ -7104,7 +7109,8 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     if (def_contracts) [[unlikely]] declare_contracts(f, def_contracts, params, td->def != nullptr, b);
     f->lazy = arena().make<LazyBody>(pos_, params, std::move(b));
     if (td->fast_sig_state == 0 && !td->runtime && !td->def && !decl_contracts && !def_contracts && !f->attrs
-        && !f->has_packs && !(pattern_undo.v && any_dependent(args)) && toks_[pos_].kind == Tok::LBrace
+        && !f->has_packs && !(pattern_undo.v && any_dependent(args))
+        && (toks_[pos_].kind == Tok::LBrace || toks_[pos_].kind == Tok::LazyBody)
         && td->pattern && td->pattern->kind == TypeKind::Func && !td->pattern->variadic
         && td->pattern->params.size() == params.size() - f->hidden) {
         usize p0 = f->hidden;
@@ -7142,7 +7148,6 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     }
     prog_.funcs.push_back(f);
     f->inst_depth = inst_depth;
-    func_inst_key_[f] = key;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
     f->on_placeholders = pattern_undo.v && any_dependent(args);
     f->inst_of = td;
