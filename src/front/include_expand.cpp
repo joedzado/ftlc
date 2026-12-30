@@ -846,59 +846,66 @@ struct IncludePlan : Ftl::ProgramFiles {
         };
         Vec<Vec<Directive>> dirs(begin.size());
         Vec<u8> unsure(begin.size());
-        for (usize f = 0; f < begin.size(); ++f) {
-            usize to = file_end(f);
-            bool comment = false, split = false;
-            u32 line = first_line[f];
-            bool odd_chars = Ftl::find_byte(text.data() + begin[f], text.data() + to, '\f', '\v', '%') < text.data() + to;
-            for (usize a = begin[f]; a < to; ++line) {
-                const char* t = text.data();
-                if (!split) {
-                    const char* q = t + a;
-                    auto comment_mark = [&] { return comment ? q + 1 < t + to && q[1] == '/' : q > t && q[-1] == '/'; };
-                    while ((q = Ftl::find_byte(q, t + to, '#', '*', '\\')) < t + to && *q == '*' && !comment_mark()) ++q;
-                    if (q == t + to) break;
-                    while (q > t + a && q[-1] != '\n') --q;
-                    line += u32(Ftl::count_byte(t + a, q, '\n'));
-                    a = usize(q - t);
-                }
-                const char* s = Ftl::find_byte(t + a, t + to, '\n', '*');
-                bool star = s < t + to && *s == '*';
-                usize z = usize((star ? Ftl::find_byte(s, t + to, '\n') : s) - t);
-                StringView ln(t + a, z - a);
-                StringView d = comment ? StringView{} : IncludeText::directive_of(ln);
-                bool cond = d.starts_with("if") || d.starts_with("el") || d.starts_with("endif");
-                if ((star || (!comment && (d.empty() ? odd_chars : d.find_first_of("/\\") != StringView::npos)))
-                    && IncludeText::odd_directive(ln, comment, d, z + 1 < to && is_ident_char(t[z + 1])))
-                    return;
-                if (!d.empty()) dirs[f].push_back({line, a, z, d, cond});
-                unsure[f] |= (ln.ends_with('\\') || ln.ends_with("\\\r"))
-                    && (cond || ln.contains("//") || (!d.empty() && !d.contains(' ') && !d.contains('\t')));
-                usize i = split && !comment && ln.starts_with('*') ? 1 : 0;
-                comment |= i == 1;
-                split = ((ln.ends_with("/\\") || ln.ends_with("/\\\r")) && !ln.contains("//") && !ln.contains('"')
-                         && !ln.contains('\''))
-                    || (split && (ln == "\\" || ln == "\\\r"));
-                for (; star && i + 1 < ln.size(); ++i) {
-                    char c = ln[i], n = ln[i + 1];
-                    if (comment) {
-                        if (c == '*' && n == '/') comment = false, ++i;
-                    } else if (c == '/' && n == '*') {
-                        comment = true, ++i;
-                    } else if (c == '/' && n == '/') {
-                        break;
-                    } else if (c == '"' || (c == '\'' && !IncludeText::digit_separator(ln, i))) {
-                        i = IncludeText::literal_end(ln, i);
+        Atomic<bool> bail{false};
+        Ftl::parallel_runs(begin.size(), 1, text.size() * 4, [&](usize, usize lo, usize hi) {
+            for (usize f = lo; f < hi; ++f) {
+                if (bail.load(std::memory_order_relaxed)) return;
+                usize to = file_end(f);
+                bool comment = false, split = false;
+                u32 line = first_line[f];
+                bool odd_chars = Ftl::find_byte(text.data() + begin[f], text.data() + to, '\f', '\v', '%') < text.data() + to;
+                for (usize a = begin[f]; a < to; ++line) {
+                    const char* t = text.data();
+                    if (!split) {
+                        const char* q = t + a;
+                        auto comment_mark = [&] { return comment ? q + 1 < t + to && q[1] == '/' : q > t && q[-1] == '/'; };
+                        while ((q = Ftl::find_byte(q, t + to, '#', '*', '\\')) < t + to && *q == '*' && !comment_mark()) ++q;
+                        if (q == t + to) break;
+                        while (q > t + a && q[-1] != '\n') --q;
+                        line += u32(Ftl::count_byte(t + a, q, '\n'));
+                        a = usize(q - t);
                     }
+                    const char* s = Ftl::find_byte(t + a, t + to, '\n', '*');
+                    bool star = s < t + to && *s == '*';
+                    usize z = usize((star ? Ftl::find_byte(s, t + to, '\n') : s) - t);
+                    StringView ln(t + a, z - a);
+                    StringView d = comment ? StringView{} : IncludeText::directive_of(ln);
+                    bool cond = d.starts_with("if") || d.starts_with("el") || d.starts_with("endif");
+                    if ((star || (!comment && (d.empty() ? odd_chars : d.find_first_of("/\\") != StringView::npos)))
+                        && IncludeText::odd_directive(ln, comment, d, z + 1 < to && is_ident_char(t[z + 1]))) {
+                        bail.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (!d.empty()) dirs[f].push_back({line, a, z, d, cond});
+                    unsure[f] |= (ln.ends_with('\\') || ln.ends_with("\\\r"))
+                        && (cond || ln.contains("//") || (!d.empty() && !d.contains(' ') && !d.contains('\t')));
+                    usize i = split && !comment && ln.starts_with('*') ? 1 : 0;
+                    comment |= i == 1;
+                    split = ((ln.ends_with("/\\") || ln.ends_with("/\\\r")) && !ln.contains("//") && !ln.contains('"')
+                             && !ln.contains('\''))
+                        || (split && (ln == "\\" || ln == "\\\r"));
+                    for (; star && i + 1 < ln.size(); ++i) {
+                        char c = ln[i], n = ln[i + 1];
+                        if (comment) {
+                            if (c == '*' && n == '/') comment = false, ++i;
+                        } else if (c == '/' && n == '*') {
+                            comment = true, ++i;
+                        } else if (c == '/' && n == '/') {
+                            break;
+                        } else if (c == '"' || (c == '\'' && !IncludeText::digit_separator(ln, i))) {
+                            i = IncludeText::literal_end(ln, i);
+                        }
+                    }
+                    a = z + 1;
                 }
-                a = z + 1;
+                StringView t(text.data() + begin[f], to - begin[f]);
+                for (usize q = t.find("R\""); q != StringView::npos && !unsure[f]; q = t.find("R\"", q + 2)) {
+                    StringView ln = t.substr(q, min(t.find('\n', q), t.size()) - q);
+                    unsure[f] |= IncludeText::raw_quote(text, begin[f] + q + 1) && ln.find('(') < ln.find('"', 2);
+                }
             }
-            StringView t(text.data() + begin[f], to - begin[f]);
-            for (usize q = t.find("R\""); q != StringView::npos && !unsure[f]; q = t.find("R\"", q + 2)) {
-                StringView ln = t.substr(q, min(t.find('\n', q), t.size()) - q);
-                unsure[f] |= IncludeText::raw_quote(text, begin[f] + q + 1) && ln.find('(') < ln.find('"', 2);
-            }
-        }
+        });
+        if (bail.load(std::memory_order_relaxed)) return;
         auto note_name = [](StringSet& names, StringView d) {
             if (d.starts_with("define") || d.starts_with("undef"))
                 names.emplace(IncludeText::word(d, d[0] == 'd' ? 6 : 5));

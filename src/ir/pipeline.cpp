@@ -176,6 +176,10 @@ void cleanup_function(const Module& m, Function& f) {
     lower_builtin_calls(m, f);
     simplify_cfg(f);
     promote_allocas(f);
+    if (m.optimize_size) {
+        simplify_rounds(f, 2, true);
+        return;
+    }
     bool small = f.blocks.size() <= 128;
     if (small) fold_ranged_checks(f);
     auto rounds = [](Function& g) { simplify_rounds(g, 8, true); };
@@ -323,8 +327,6 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         number_blocks(f);
         if (m.optimize_size) {
             simplify_rounds(f, 2, false);
-            local_value_numbering(m, f);
-            eliminate_dead_code(f);
             if (fold_exception_flag(m, f)) simplify_cfg(f), eliminate_dead_code(f);
             if (thread_decided_branches(f)) simplify_cfg(f);
             if (bool signs = false; fold_dominated_branches(f, !m.null_checks, &signs)) {
@@ -1140,7 +1142,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
     bool new_noreturn = infer_noreturn(m);
     if (level >= 2 && inline_calls(m)) {
         mark_allocators();
-        fold_unwritten_globals(m);
+        if (!m.optimize_size) fold_unwritten_globals(m);
     }
     if (level >= 2) propagate_constant_arguments(m);
     for (const auto& [f, _] : m.host_exports) f->arg_pieces.clear(), f->reg_ret = false;
@@ -1149,7 +1151,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
     if constexpr (target_has_two_word_return) return_in_registers(m);
     else
         for (Function* f : m.funcs) f->reg_ret = false;
-    if (level >= 2) compute_no_capture(m);
+    if (level >= 2 && !m.optimize_size) compute_no_capture(m);
     for (Function* f : m.funcs) f->calls.clear();
     for (Function*& s : sincos)
         if (!contains(m.funcs, s)) s = nullptr;
