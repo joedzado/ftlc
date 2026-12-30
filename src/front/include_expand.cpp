@@ -193,19 +193,25 @@ struct IncludeFiles {
         return -1;
 #endif
     }
-    UnorderedMap<String, bool> subdirs{};
+    Vec<u8> dir_loaded{};
+    Vec<StringSet> dir_entries{};
     bool absent(usize k, StringView name) {
+        if (k >= dirs.size() || name.empty()) return false;
         usize slash = name.find('/');
-        if (slash == StringView::npos) return false;
-        String a(name.substr(0, slash));
-        auto [it, fresh] = subdirs.try_emplace(dirs[k] + "/" + a);
-        if (fresh) {
-            struct stat st;
-            int at = dir_fd(k);
-            it->second = at != -2 && (at >= 0 ? fstatat(at, a.c_str(), &st, 0) : stat(it->first.c_str(), &st)) == 0
-                && S_ISDIR(st.st_mode);
+        StringView head = slash == StringView::npos ? name : name.substr(0, slash);
+        if (head.empty() || head == "." || head == "..") return false;
+        if (dir_loaded.size() < dirs.size()) {
+            dir_loaded.resize(dirs.size(), 0);
+            dir_entries.resize(dirs.size());
         }
-        return !it->second;
+        if (!dir_loaded[k]) {
+            dir_loaded[k] = 1;
+            if (DIR* d = opendir(dirs[k].c_str())) {
+                while (struct dirent* e = readdir(d)) dir_entries[k].insert(e->d_name);
+                closedir(d);
+            }
+        }
+        return !dir_entries[k].contains(String(head));
     }
     String resolve_include(StringView name, bool angle, const String& dir, int from = -1, int* at = nullptr) {
         String n(name);
@@ -234,7 +240,7 @@ struct IncludeFiles {
         chains.push_back(u32(probes.size()));
         if (!angle && from < 0) probes.push_back({dir + String(name), 0, String::npos});
         for (usize k = max(usize(max(from, 0)), angle ? quote_dirs : 0); k < dirs.size(); ++k)
-            probes.push_back({dirs[k] + "/" + String(name), k, dirs[k].size() + 1});
+            if (!absent(k, name)) probes.push_back({dirs[k] + "/" + String(name), k, dirs[k].size() + 1});
     }
     void prefetch(Vec<Probe>& probes, const Vec<u32>& chains) {
         StringSet claimed;
@@ -375,8 +381,8 @@ struct IncludeText {
         if (ln.ends_with('\\')) return false;
         return ln.find_first_of("\"'") == StringView::npos || (!ln.contains('/') && !ln.contains("R\""));
     }
-    static String guard_of(StringView src, usize* open_line, usize* close_line, bool branch = false) {
-        String g;
+    static StringView guard_of(StringView src, usize* open_line, usize* close_line, bool branch = false) {
+        StringView g;
         int d = 0, prefix_depth = 0, prefix_code = 0;
         bool in_comment = false, defined = false;
         usize pos = 0, g_line = 0;
@@ -468,7 +474,7 @@ struct IncludeText {
                     continue;
                 }
                 if (!dir.starts_with("ifndef")) return "";
-                g = String(word(dir, 6));
+                g = word(dir, 6);
                 if (g.empty() || !has_next) return "";
                 if (branch) {
                     if (open_line) *open_line = pos;
@@ -675,21 +681,65 @@ struct IncludePlan : Ftl::ProgramFiles {
         auto* p = static_cast<IncludePlan*>(self);
         return !p->search(f).resolve_include(name, angle, p->dir(f), p->next_from(f, next)).empty();
     }
+    struct GuardSpan {
+        u32 off = 0, len = 0;
+        u8 flags = 0;
+    };
+    Vec<GuardSpan> pre_guards;
+    void precompute_guards() {
+        usize n = begin.size();
+        if (n < 4 || Ftl::jobs() <= 1) return;
+        pre_guards.assign(n, {});
+        Vec<u8> is_root(n, 0);
+        for (const auto& u : units)
+            if (u.root < n) is_root[u.root] = 1;
+        Vec<u32> todo;
+        todo.reserve(n);
+        u64 bytes = 0;
+        for (u32 f = 0; f < n; ++f) {
+            if (is_root[f]) continue;
+            usize len = (f + 1 < n ? begin[f + 1] : text_moved.size()) - begin[f];
+            todo.push_back(f);
+            bytes += len;
+        }
+        if (todo.size() < 4) return;
+        auto compute = [&](u32 idx) {
+            u32 f = todo[idx];
+            StringView t = text_moved.substr(begin[f], (f + 1 < n ? begin[f + 1] : text_moved.size()) - begin[f] - 3 - eol_added[f]);
+            for (u32 k = f < head_lines.size() ? head_lines[f] : 0; k > 0; --k) t.remove_prefix(t.find('\n') + 1);
+            usize a = 0, b = 0;
+            StringView g = IncludeText::guard_of(t, nullptr, nullptr);
+            if (!g.empty()) {
+                pre_guards[f] = {u32(g.data() - text_moved.data()), u32(g.size()), 1};
+                return;
+            }
+            g = IncludeText::guard_of(t, &a, &b, true);
+            if (!g.empty() && IncludeText::only_closing(t.substr(0, a)) && IncludeText::only_closing(t.substr(b)))
+                pre_guards[f] = {u32(g.data() - text_moved.data()), u32(g.size()), 2};
+        };
+        Ftl::parallel_for(Ftl::iota_order(todo.size()), bytes / 4 * Ftl::work_ns, compute);
+    }
     static String read_guard_in(void* self, u32 f, bool* plain, bool* closing_rest) {
         auto* p = static_cast<IncludePlan*>(self);
+        if (f < p->pre_guards.size()) {
+            GuardSpan gs = p->pre_guards[f];
+            *plain = (gs.flags & 1) != 0;
+            *closing_rest = (gs.flags & 2) != 0;
+            return gs.len ? String(p->text_moved.substr(gs.off, gs.len)) : String();
+        }
         usize n = p->begin.size();
         StringView t = f < n ? p->text_moved.substr(p->begin[f], (f + 1 < n ? p->begin[f + 1] : p->text_moved.size()) - p->begin[f] - 3 - p->eol_added[f])
                              : p->late_files[f - n].first;
         for (u32 k = f < p->head_lines.size() ? p->head_lines[f] : 0; k > 0; --k) t.remove_prefix(t.find('\n') + 1);
         usize a = 0, b = 0;
-        String g = IncludeText::guard_of(t, nullptr, nullptr);
+        StringView g = IncludeText::guard_of(t, nullptr, nullptr);
         *plain = !g.empty();
-        if (*plain) return g;
+        if (*plain) return String(g);
         g = IncludeText::guard_of(t, &a, &b, true);
         *closing_rest = !g.empty() && IncludeText::only_closing(t.substr(0, a))
             && IncludeText::only_closing(t.substr(b));
         if (!*closing_rest) return "";
-        return g;
+        return String(g);
     }
     static String find_in(void* self, u32 f, StringView name, bool angle) {
         auto* p = static_cast<IncludePlan*>(self);

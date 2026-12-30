@@ -452,7 +452,7 @@ class Interner {
         for (usize i = h & base_mask_;; i = (i + 1) & base_mask_) {
             u64 v = load_u64(base_slots_ + 8 * i);
             if (!v) break;
-            if ((v ^ h) >> 32 == 0 && same_name(name(u32(v) - 1), s))
+            if ((v ^ h) >> 32 == 0 && same_name(base_name(u32(v) - 1), s))
                 return u32(v) - 1;
         }
         usize mask = slots_.size() - 1;
