@@ -446,8 +446,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             simplify_cfg(f);
             eliminate_dead_code(f);
         }
-        if (search_sorted_tables(m, f)) clean();
-        if (scan_sorted_tables(m, f)) clean();
+        if (GATED(loops, search_sorted_tables(m, f))) clean();
+        if (GATED(loops, scan_sorted_tables(m, f))) clean();
         if (!m.optimize_size && GATED(loops, unroll_and_jam(m, f))) {
             checked_dominance(f, "jam");
             local_value_numbering(m, f);

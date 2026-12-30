@@ -495,13 +495,15 @@ static bool trim_zero_fills(Function& f) {
 bool eliminate_dead_stores(const Module& m, Function& f) {
     bool trimmed = trim_zero_fills(f);
     if (trimmed) drop_dead(f);
-    compute_rpo(f);
     bool stores = false;
     for (const Inst* i : insts_of(f))
         if ((stores = i->op == Op::Store || i->op == Op::MemCopy || lowered_fill(i))) break;
-    if (!stores && !verify_memos()) return false;
+    if (!stores && !verify_memos()) return trimmed;
+    compute_rpo(f);
     AliasInfo ai(m, f, true);
-    Vec<u8> read(usize(ai.num_classes()), 0), stored(usize(f.next_id), 0);
+    Scratch<Vec<u8>> read, stored;
+    read.assign(usize(ai.num_classes()), 0);
+    stored.assign(usize(f.next_id), 0);
     for (Inst* i : insts_of(f)) {
         if (i->op == Op::Store) stored[i->ops[0]->id] = stored[i->ops[0]->id] ? 2 : 1;
         if (i->op == Op::Load) read[ai.class_of(i->ops[0])] = 1;
@@ -509,17 +511,37 @@ bool eliminate_dead_stores(const Module& m, Function& f) {
         if (i->op == Op::Call && !lowered_fill(i)) ai.for_each_passed_class(i, [&](i32 c) { read[c] = 1; });
     }
     bool changed = false;
-    Vec<i32> head(usize(f.next_id), -1), next_same, survivors;
-    Vec<i32> touched;
-    Vec<Inst*> pending;
-    usize n_pending = 0;
+    Scratch<Vec<i32>> head;
+    head.assign(usize(f.next_id), -1);
+    Vec<i32> next_same, survivors, touched, live_idx;
+    struct Pending {
+        Inst* inst;
+        i32 cls;
+        Inst* bo_base;
+        i64 bo_off;
+        i64 ai_off;
+        i32 live_pos;
+        bool is_local;
+        bool bo_ready;
+    };
+    Vec<Pending> pending;
     bool vops = false;
+    auto drop_live = [&](i32 idx) {
+        i32 lp = pending[idx].live_pos;
+        if (lp < 0) return;
+        i32 last = live_idx.back();
+        live_idx[usize(lp)] = last;
+        pending[last].live_pos = lp;
+        live_idx.pop_back();
+        pending[idx].live_pos = -1;
+        pending[idx].inst = nullptr;
+    };
     auto clear_pending = [&] {
         for (i32 a : touched) head[a] = -1;
         touched.clear();
         pending.clear();
         next_same.clear();
-        n_pending = 0;
+        live_idx.clear();
         vops = false;
     };
     for (Block* b : f.blocks) {
@@ -534,16 +556,16 @@ bool eliminate_dead_stores(const Module& m, Function& f) {
                 }
                 if (i->op == Op::Store) {
                     usize a = usize(i->ops[0]->id);
-                    if (stored[a] < 2 && !ai.is_local_class(c)) continue;
+                    bool is_loc = ai.is_local_class(c);
+                    if (stored[a] < 2 && !is_loc) continue;
                     if (head[a] < 0) touched.push_back(i32(a));
                     survivors.clear();
                     for (i32 k = head[a]; k >= 0; k = next_same[k]) {
-                        Inst*& p = pending[k];
+                        Inst* p = pending[k].inst;
                         if (!p) continue;
                         if (ty_size(p->mem) <= ty_size(i->mem)) {
                             kill(p);
-                            p = nullptr;
-                            --n_pending;
+                            drop_live(k);
                             changed = true;
                         } else {
                             survivors.push_back(k);
@@ -554,33 +576,48 @@ bool eliminate_dead_stores(const Module& m, Function& f) {
                         next_same[survivors[s]] = link;
                         link = survivors[s];
                     }
-                    head[a] = i32(pending.size());
-                    pending.push_back(i);
+                    i32 idx = i32(pending.size());
+                    head[a] = idx;
+                    i32 lp = i32(live_idx.size());
+                    live_idx.push_back(idx);
+                    pending.push_back({i, c, nullptr, 0, ai.offset_of(i->ops[0]), lp, is_loc, false});
                     next_same.push_back(link);
-                    ++n_pending;
                 } else {
                     clear_pending();
                 }
                 continue;
             }
             if (i->op == Op::Load) {
-                if (!n_pending) continue;
+                if (live_idx.empty()) continue;
                 i32 lc = ai.class_of(i->ops[0]);
-                for (Inst*& p : pending) {
-                    if (!p) continue;
-                    i32 pc = ai.class_of(p->ops[0]);
+                bool l_arg = ai.arg_based(i->ops[0]);
+                bool l_bo_ready = false;
+                Inst* lb = nullptr;
+                i64 lbo = 0;
+                i64 lo_ai = ai.offset_of(i->ops[0]);
+                for (usize li = 0; li < live_idx.size();) {
+                    i32 idx = live_idx[li];
+                    Pending& pe = pending[idx];
+                    Inst* p = pe.inst;
+                    i32 pc = pe.cls;
                     bool known = lc != AliasInfo::unknown_class && pc != AliasInfo::unknown_class;
                     bool distinct = (known && lc != pc) || tbaa_disjoint(p, i)
                         || (!known && ai.disjoint_roots(p->ops[0], i->ops[0]))
-                        || (ai.is_local_class(pc) && ai.arg_based(i->ops[0]));
+                        || (pe.is_local && l_arg);
                     if (!distinct) {
-                        auto [lb, lo] = base_offset(i->ops[0]);
-                        auto [pb, po] = base_offset(p->ops[0]);
-                        distinct = lb == pb
-                            && (ends_by(lo, ty_size(i->mem), po) || ends_by(po, ty_size(p->mem), lo));
+                        if (!l_bo_ready) {
+                            auto bo = base_offset(i->ops[0]);
+                            lb = bo.base, lbo = bo.off, l_bo_ready = true;
+                        }
+                        if (!pe.bo_ready) {
+                            auto bo = base_offset(p->ops[0]);
+                            pe.bo_base = bo.base, pe.bo_off = bo.off, pe.bo_ready = true;
+                        }
+                        distinct = lb == pe.bo_base
+                            && (ends_by(lbo, ty_size(i->mem), pe.bo_off) || ends_by(pe.bo_off, ty_size(p->mem), lbo));
                     }
                     if (!distinct && lc == pc && lc != AliasInfo::unknown_class) {
-                        i64 lo = ai.offset_of(i->ops[0]), po = ai.offset_of(p->ops[0]);
+                        i64 lo = lo_ai, po = pe.ai_off;
                         IndexPart lv, pv;
                         i64 lvo, pvo;
                         if ((lo == AliasInfo::unknown_offset || po == AliasInfo::unknown_offset)
@@ -592,18 +629,20 @@ bool eliminate_dead_stores(const Module& m, Function& f) {
                             && (ends_by(lo, ty_size(i->mem), po) || ends_by(po, ty_size(p->mem), lo));
                     }
                     if (!distinct) {
-                        p = nullptr;
-                        --n_pending;
+                        drop_live(idx);
+                    } else {
+                        ++li;
                     }
                 }
-                if (!n_pending) clear_pending();
+                if (live_idx.empty()) clear_pending();
                 continue;
             }
             if (i->op == Op::VOp) vops = true;
             else if (memory_op[u8(i->op)]) clear_pending();
-            else if (i->op == Op::Ret && n_pending && !vops)
-                for (Inst*& p : pending)
-                    if (p && ai.is_local_class(ai.class_of(p->ops[0]))) kill(p), p = nullptr, changed = true;
+            else if (i->op == Op::Ret && !live_idx.empty() && !vops)
+                for (i32 idx : live_idx)
+                    if (pending[idx].inst && pending[idx].is_local)
+                        kill(pending[idx].inst), pending[idx].inst = nullptr, changed = true;
         }
     }
     changed |= eliminate_dead_local_stores(f, ai);
