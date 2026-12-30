@@ -305,6 +305,7 @@ struct TemplateDef : TemplateDecl {
     TraitBlueprint* blueprint = nullptr;
     Vec<LazyMembers::Decl> cached_lazy_decls;
     bool vocab_checked = false;
+    bool empty_method_bp = false;
     u8 vocab_kind = 0; // 1=optional, 2=pair, 3=array
     LazyStringMap<Type*> class_inst;
     bool program_spec = false;

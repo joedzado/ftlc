@@ -7139,6 +7139,24 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     StructDef* sd = st->sd;
     TemplateDef* body_td = ps ? ps : td;
     if (!td->owner && td->members.empty() && try_apply_trait_blueprint(td, body_td, st)) return;
+    if (!td->runtime && !td->owner && td->members.empty() && body_td->empty_method_bp && !body_td->cached_lazy_decls.empty()) {
+        st->size = st->align = 1;
+        sd->dsize = sd->nvsize = 1;
+        sd->complete = true;
+        sd->pod_layout = true;
+        sd->settled = true;
+        sd->lazy_members = arena().make<LazyMembers>();
+        sd->lazy_members->cls = st;
+        sd->lazy_members->decls.reserve(body_td->cached_lazy_decls.size());
+        for (const auto& d : body_td->cached_lazy_decls) {
+            LazyMembers::Decl copy = d;
+            copy.declared = false;
+            sd->lazy_members->decls.push_back(copy);
+            ++sd->lazy_members->undeclared;
+            sd->lazy_members->has_tmpl |= copy.tmpl;
+        }
+        return;
+    }
     if (try_apply_vocab_blueprint(td, ps, st)) return;
     SavedState s = enter_template(td->ns);
     cur_class_ = nullptr;
@@ -7173,9 +7191,32 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     in_pattern_ = false;
     if (!ps) packed_body_ = toks_[td->pos].suffix, instantiating_.push_back(sd);
     class_body(st, sd->name);
-    if (td->runtime && !ps && !td->owner && sd->lazy_members && td->cached_lazy_decls.empty()
-        && !sd->lazy_members->decls.empty())
-        td->cached_lazy_decls = sd->lazy_members->decls;
+    if (!td->owner && td->members.empty() && sd->lazy_members && !sd->lazy_members->decls.empty()) {
+        if (td->runtime && !ps && td->cached_lazy_decls.empty())
+            td->cached_lazy_decls = sd->lazy_members->decls;
+        if (!td->runtime && !body_td->empty_method_bp && sd->complete && sd->settled && !sd->is_union
+            && sd->fields.empty() && sd->bases.empty() && sd->vbases.empty()
+            && sd->nested.empty() && sd->nested_templates.empty() && sd->local_statics.empty()
+            && sd->methods.empty() && !sd->polymorphic && !sd->has_objects
+            && !sd->sm.declared && !sd->deleted_members && sd->using_members.empty()
+            && sd->using_from.empty() && !sd->inherit_ctors && sd->inherit_more.empty()
+            && st->size == 1 && st->align == 1 && sd->dsize == 1 && sd->nvsize == 1) {
+            usize bp_pos = ps ? ps->body_pos : td->pos + 2;
+            bool pure_body = bp_pos < toks_.size() && toks_[bp_pos].kind == Tok::LBrace;
+            for (int d = 0; pure_body && bp_pos < toks_.size(); ++bp_pos) {
+                Tok k = toks_[bp_pos].kind;
+                if (k == Tok::LBrace) ++d;
+                else if (k == Tok::RBrace) { if (--d <= 0) break; }
+                else if (d == 1 && ((k == Tok::Ident && (toks_[bp_pos].sym == S_static_assert || toks_[bp_pos].sym == S_friend))
+                                    || k == Tok::KwUsing || k == Tok::KwTypedef))
+                    pure_body = false;
+            }
+            if (pure_body) {
+                if (body_td->cached_lazy_decls.empty()) body_td->cached_lazy_decls = sd->lazy_members->decls;
+                body_td->empty_method_bp = true;
+            }
+        }
+    }
     if (!td->runtime && user_lazy_members && body_td->lazy_marked < 0 && sd->lazy_members)
         body_td->lazy_marked = sd->lazy_members->decls.empty() ? 0 : 1;
     if (!ps) instantiating_.pop_back();
@@ -11813,7 +11854,7 @@ u64 Parser::abi_type_hash(Type* t, int depth, u32 skip_pos) {
     }
     if (t->is_struct()) {
         StructDef* sd = t->sd;
-        if (!sd || !sd->complete || sd->polymorphic || !sd->vbases.empty() || !sd->bases.empty()
+        if (!sd || !sd->complete || sd->polymorphic || sd->is_closure || !sd->vbases.empty() || !sd->bases.empty()
             || !sd->local_statics.empty()
             || (!sd->tmpl && (sd->fields.empty() || !trivially_copyable(t) || !trivially_destructible(t)))) {
             mix(reinterpret_cast<uintptr_t>(sd));
@@ -11840,6 +11881,10 @@ u64 Parser::abi_type_hash(Type* t, int depth, u32 skip_pos) {
         if (!sd->tmpl) {
             mix(u64(sd->methods.size()) ^ 0x3141592653589793ULL);
             for (const Func* m : sd->methods) {
+                if (m->method == S_operator_call || interner().name(m->method).starts_with("operator")) {
+                    mix(reinterpret_cast<uintptr_t>(sd));
+                    return h;
+                }
                 mix(u64(m->method) | (u64(m->is_static) << 32) | (u64(m->const_method) << 33));
                 mix(trivial_getter_sig(m));
             }
@@ -11863,6 +11908,7 @@ bool Parser::same_abi_type(Type* a, Type* b, int depth, u32 skip_pos) {
         StructDef *sa = a->sd, *sb = b->sd;
         if (sa == sb) return true;
         if (!sa || !sb || !sa->complete || !sb->complete || sa->polymorphic || sb->polymorphic
+            || sa->is_closure || sb->is_closure
             || !sa->vbases.empty() || !sb->vbases.empty() || !sa->bases.empty() || !sb->bases.empty()
             || sa->is_union != sb->is_union || sa->fields.size() != sb->fields.size()
             || !sa->local_statics.empty() || !sb->local_statics.empty()
@@ -11887,6 +11933,8 @@ bool Parser::same_abi_type(Type* a, Type* b, int depth, u32 skip_pos) {
             if (sa->methods.size() != sb->methods.size()) return false;
             for (usize i = 0; i < sa->methods.size(); ++i) {
                 const Func *ma = sa->methods[i], *mb = sb->methods[i];
+                if (ma->method == S_operator_call || interner().name(ma->method).starts_with("operator"))
+                    return false;
                 if (ma->method != mb->method || ma->is_static != mb->is_static
                     || ma->const_method != mb->const_method
                     || trivial_getter_sig(ma) != trivial_getter_sig(mb))
@@ -11934,7 +11982,7 @@ bool Parser::is_shape_reusable_body(const Func* f) {
                     const Func* cal = e->fn;
                     if (!cal) return false;
                     while (cal->link) cal = cal->link;
-                    if (cal != f && !cal->runtime && (cal->inst_of || cal->cls)
+                    if (cal != f && (cal->inst_of || cal->cls)
                         && !shape_reusable_fns_.contains(cal) && trivial_getter_sig(cal) == 0)
                         return false;
                     for (const Expr* a : e->cargs()) estack.push_back(a);
@@ -12481,18 +12529,23 @@ Func* Parser::deleted_assign_chosen(Type* t, Type* u) {
 bool Parser::trivially_destructible(Type* t) {
     t = t->elem();
     if (!t->is_class()) return !t->is_owning();
-    for (const BaseSpec& b : t->sd->bases)
-        if (b.ty->is_struct() && !b.ty->sd->complete) return false;
-    for (const Field& f : t->sd->fields)
-        if ((t->sd->is_union || f.variant) && !trivially_destructible(f.ty)) return false;
-    if (!full_dtor(t)) return !t->is_owning();
     StructDef* sd = t->sd;
-    if (sd->dtor && (!sd->dtor->defaulted || sd->dtor->is_virtual)) return false;
+    if (sd->complete && sd->settled && sd->td_memo) return sd->td_memo == 2;
+    auto finish = [&](bool r) {
+        if (sd->complete && sd->settled) sd->td_memo = r ? 2 : 1;
+        return r;
+    };
     for (const BaseSpec& b : sd->bases)
-        if (!trivially_destructible(b.ty)) return false;
+        if (b.ty->is_struct() && !b.ty->sd->complete) return false;
     for (const Field& f : sd->fields)
-        if (!f.variant && !trivially_destructible(f.ty)) return false;
-    return sd->vbases.empty();
+        if ((sd->is_union || f.variant) && !trivially_destructible(f.ty)) return finish(false);
+    if (!full_dtor(t)) return finish(!t->is_owning());
+    if (sd->dtor && (!sd->dtor->defaulted || sd->dtor->is_virtual)) return finish(false);
+    for (const BaseSpec& b : sd->bases)
+        if (!trivially_destructible(b.ty)) return finish(false);
+    for (const Field& f : sd->fields)
+        if (!f.variant && !trivially_destructible(f.ty)) return finish(false);
+    return finish(sd->vbases.empty());
 }
 
 bool Parser::public_base(Type* base, Type* derived) {

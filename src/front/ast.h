@@ -266,7 +266,7 @@ struct StructDef {
     i8 default_cmp_cat = -1;
     u8 pragma_pack = 0;
     u8 acc_paths = 0;
-    u8 nzi_memo = 0, zp_memo = 0, dmt_memo = 0, mi_memo = 0, tc_memo = 0, nc_memo = 0;
+    u8 nzi_memo = 0, zp_memo = 0, dmt_memo = 0, mi_memo = 0, tc_memo = 0, nc_memo = 0, td_memo = 0;
     u32 field_index_n = 0;
     u32 dsize = 0;
     u32 nvsize = 0;
