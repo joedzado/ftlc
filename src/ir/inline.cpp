@@ -2971,7 +2971,8 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
             || (!target_start_hook.empty() && f->name == target_start_hook)
             || (stack_protector && (f->name == "__stack_chk_fail" || f->name == "__ftl_ssp_init"))
             || (glibc_bridge && f->name == "__ftl_glibc_bridge_start")
-            || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));
+            || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal)
+                && !(m.internal_shard && (f->declared_inline || f->in_class || f->tmpl_inst)));
         if (f->reachable) work.push_back(f);
     }
     auto visit = [&](Function* g) {
@@ -2979,7 +2980,10 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         g->reachable = true;
         work.push_back(g);
     };
-    for (const auto& [w, name] : m.host_exports) visit(w);
+    for (const auto& [w, name] : m.host_exports) {
+        if (m.internal_shard && (w->declared_inline || w->in_class || w->tmpl_inst)) continue;
+        visit(w);
+    }
     for (const auto& [address, f] : m.callbacks) visit(f);
     for (const auto& r : m.host_cb_relocs) visit(r.wrapper);
     for (const auto& [_, w] : m.ftlc_exports_for_obj) visit(w);
@@ -3015,6 +3019,8 @@ void drop_uncalled_functions(Module& m, const Vec<Vec<Function*>>& callees, cons
     for (Function* f : m.funcs)
         if (!f->reachable) dropped.push_back(f);
     for_each_function(m, dropped, [](Function& f) { release_body(f); });
+    if (m.internal_shard && !dropped.empty())
+        erase_if(m.host_exports, [](const auto& p) { return !p.first->reachable; });
     erase_if(m.funcs, [](Function* f) { return !f->reachable; });
 }
 

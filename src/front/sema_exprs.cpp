@@ -2559,7 +2559,11 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
             Vec<Func*> cands;
             collect_methods(l->ty, S_assign, cands);
             if (methods_named(l->ty->sd, S_assign).empty()) drop_base_copy_assigns(l->ty, cands);
-            if (has_member_templates(l->ty)) {
+            bool skip_opt_mt = l->ty->sd->tmpl && l->ty->sd->tmpl->vocab_kind == 1
+                && l->ty->sd->bindings.size() == 1 && l->ty->sd->bindings[0].second.ty
+                && r->kind != ExprKind::InitList && r->ty
+                && same_type(Types::unqual(unref(r->ty)), l->ty->sd->bindings[0].second.ty);
+            if (!skip_opt_mt && has_member_templates(l->ty)) {
                 Vec<Expr*> a2{l, r};
                 add_member_templates(l->ty, S_assign, a2, cands, true);
                 if (methods_named(l->ty->sd, S_assign).empty() && member_templates_named(l->ty->sd, S_assign).empty()

@@ -7078,11 +7078,13 @@ bool Parser::try_apply_vocab_blueprint(TemplateDef* td, TemplateDef* ps, Type* s
             s2->expr->ty = ret;
             finish_fn(f, params, {s1, s2}, false, false);
         }
-        // optional& operator=(const T& v) noexcept
-        {
+        // optional& operator=(const T& v) noexcept & optional& operator=(T&& v) noexcept
+        for (int is_rr = 0; is_rr < 2; ++is_rr) {
             Type* ret = Types::ref(st);
-            Type* fty = func(ret, {cTr}, false);
-            Var* vv = new_var(interner().intern("v"), cTr);
+            Type* pty = is_rr ? Types::ref(T) : cTr;
+            if (is_rr) pty->rref = true;
+            Type* fty = func(ret, {pty}, false);
+            Var* vv = new_var(interner().intern("v"), pty);
             Vec<Var*> params{vv};
             Func* f = make_method(st, S_assign, fty, params, false);
             Stmt* s1 = mk_stmt(StmtKind::Expr, loc);
@@ -7100,6 +7102,7 @@ bool Parser::try_apply_vocab_blueprint(TemplateDef* td, TemplateDef* ps, Type* s
             fty->fn_const = true;
             Vec<Var*> params;
             Func* f = make_method(st, sym_conv, fty, params, false);
+            f->const_method = true;
             Stmt* s = mk_stmt(StmtKind::Return, loc);
             s->expr = member(self_deref(params[0]), 0, bool_type);
             finish_fn(f, params, {s}, false, true);
@@ -7110,6 +7113,7 @@ bool Parser::try_apply_vocab_blueprint(TemplateDef* td, TemplateDef* ps, Type* s
             fty->fn_const = true;
             Vec<Var*> params;
             Func* f = make_method(st, sym_hv, fty, params, false);
+            f->const_method = true;
             Stmt* s = mk_stmt(StmtKind::Return, loc);
             s->expr = member(self_deref(params[0]), 0, bool_type);
             finish_fn(f, params, {s}, false, false);

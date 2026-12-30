@@ -304,9 +304,15 @@ bool float_phi_webs(Function& f) {
     };
     auto computed = [&](const Inst* v) { return bits_of_double(v) && arith(v->ops[0]); };
     bool any = false;
-    for (Block* b : f.blocks)
-        for (Inst* i : b->phis())
-            any |= i->ty == Ty::I64 && any_of(i->ops, computed);
+    for (Block* b : f.blocks) {
+        for (Inst* i : b->phis()) {
+            if (i->ty != Ty::I64) continue;
+            for (const Inst* o : i->ops)
+                if (computed(o)) { any = true; break; }
+            if (any) break;
+        }
+        if (any) break;
+    }
     if (!any) return false;
     Vec<Inst*> phis;
     for (Block* b : f.blocks)

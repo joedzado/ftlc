@@ -953,6 +953,7 @@ struct Module {
     Vec<String> rpaths;
     bool shared_lib = false;
     bool relocatable = false;
+    bool internal_shard = false;
     UnorderedMap<i32, String> reloc_ext_vars;
     String install_name;
 #if defined(FTL_OS_MACOS)

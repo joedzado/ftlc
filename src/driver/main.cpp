@@ -3898,6 +3898,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.rpaths = opt.rpaths;
     mod.shared_lib = opt.shared_lib;
     mod.relocatable = opt.emit_macho_obj;
+    mod.internal_shard = opt.emit_macho_obj && opt.rt_pipe_fd >= 0;
     mod.install_name = opt.install_name;
     auto cxx_var_sym = [](StringView gn) -> String {
         if (gn.find("::") == StringView::npos && gn.find_first_of(".<> #") == StringView::npos) return String(gn);
@@ -5658,7 +5659,9 @@ int compile_main(Options& opt) {
                     buckets.pop_back();
                 }
                 for (const Unit* u : buckets[0]) parent_units.push_back(*u);
-                const char* child_threads = cxx_shards >= 5 ? "2" : (cxx_shards >= 3 ? "3" : "5");
+                int per_shard = cxx_shards >= 6 ? 1 : (cxx_shards >= 3 ? 3 : 5);
+                String child_jobs_str = std::to_string(per_shard);
+                const char* child_threads = child_jobs_str.c_str();
                 Vec<usize> active_b;
                 for (usize b = 1; b < buckets.size(); ++b)
                     if (!buckets[b].empty()) active_b.push_back(b);
@@ -5680,12 +5683,15 @@ int compile_main(Options& opt) {
                     }
                     if (ok) {
                         Vec<char*> cenv;
-                        String thr_kv;
+                        String thr_kv, jobs_kv;
                         char* const* envp = environ;
-                        if (!has_env_threads) {
+                        const bool has_env_jobs = std::getenv("FTLC_JOBS") != nullptr;
+                        if (!has_env_threads || !has_env_jobs) {
                             thr_kv = String("FTLC_THREADS=") + child_threads;
+                            jobs_kv = String("FTLC_JOBS=") + child_jobs_str;
                             for (char** e = environ; e && *e; ++e) cenv.push_back(*e);
-                            cenv.push_back(thr_kv.data());
+                            if (!has_env_threads) cenv.push_back(thr_kv.data());
+                            if (!has_env_jobs) cenv.push_back(jobs_kv.data());
                             cenv.push_back(nullptr);
                             envp = cenv.data();
                         }
@@ -5761,6 +5767,8 @@ int compile_main(Options& opt) {
                     if (u.cxx) parent_units.push_back(u);
             }
             if (ok && !popt.child_shards.empty()) {
+                if (cxx_shards >= 6 && !std::getenv("FTLC_JOBS"))
+                    Ftl::set_jobs(1);
                 int rc = compile(popt, &parent_units, nullptr);
                 if (rc != 77) return rc;
             } else {
