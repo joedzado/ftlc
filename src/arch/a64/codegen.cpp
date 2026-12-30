@@ -1508,7 +1508,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             return nullptr;
         };
         Inst* rot8_mask = nullptr;
-        if (f_.wide_insts == 0 || (f_.wide_insts & IR::wide_vector))
+        if (!(f_.wide_insts & IR::wide_known) || (f_.wide_insts & IR::wide_vector))
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead) continue;
@@ -1670,6 +1670,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     fold_reader(i, Fold::Fused);
                 }
             }
+        if (!mod_.optimize_size)
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 auto users = uses_[i->id];
@@ -1758,6 +1759,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (std::ranges::all_of(users, [&](const Inst* u) { return (u->block == b || anywhere) && (low ? low_reader(u, i) : value_reader(u, i)); }))
                     fold_reader(i, Fold::Low);
             }
+        if (!mod_.optimize_size)
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead || i->op != Op::Select || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
@@ -1868,6 +1870,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     Inst* u = uses_[i->id][0];
                     if (folds_in_add(u, i) && (!is_even_mul(i) || long_operands(i)) && skip_[u->ops[u->ops[0] == i]->id] == Fold::None) fold_reader(i, Fold::Operand);
                 }
+        if (!mod_.optimize_size)
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead || skip_[i->id] != Fold::None || chain_[i->id] || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
@@ -1923,6 +1926,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 fold_reader(i, Fold::Operand);
                 if (add_sub) fold_scaled(i, b);
             }
+        if (!mod_.optimize_size)
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (!floats) break;
@@ -5039,7 +5043,7 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
                 return;
             }
     for (int attempt = 0; attempt < 3; ++attempt) {
-        FuncGen g(*f, m, out, optimized, keep_fp, attempt == 2, attempt == 0);
+        FuncGen g(*f, m, out, optimized && !m.optimize_size, keep_fp, attempt == 2, attempt == 0);
         g.run();
         if (!g.out_of_range) return;
         out.a.code.clear(), out.data.clear(), out.calls.clear(), out.code_words.clear();

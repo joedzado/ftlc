@@ -1584,7 +1584,7 @@ static void list_calls_impl(Function& f, usize n) {
             bool wide = is_ivec_ty(i->ty) || is_ivec_ty(i->mem);
             if (wide || op == Op::VMem || op == Op::VOp) vec |= wide, zmm |= zmm_inst(i);
         }
-    f.wide_insts = u8((vec ? wide_vector : 0) | (zmm ? wide_zmm : 0));
+    f.wide_insts = u8(wide_known | (vec ? wide_vector : 0) | (zmm ? wide_zmm : 0));
     if constexpr (Uses) {
         if (names_global) finish_global_uses(f, n, u);
         f.global_uses = std::move(u);
@@ -1605,7 +1605,7 @@ static void check_wide_insts([[maybe_unused]] const Function& f) {
 #ifdef FTL_CHECKED
     bool vec = false, zmm = false;
     for (const Inst* i : insts_of(f)) vec |= is_ivec_ty(i->ty) || is_ivec_ty(i->mem), zmm |= zmm_inst(i);
-    if (f.wide_insts != u8((vec ? wide_vector : 0) | (zmm ? wide_zmm : 0)))
+    if ((f.wide_insts & (wide_vector | wide_zmm)) != u8((vec ? wide_vector : 0) | (zmm ? wide_zmm : 0)))
         fatal("internal: {}: its wide_insts is stale", f.name);
 #endif
 }

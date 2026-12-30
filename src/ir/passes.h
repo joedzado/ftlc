@@ -136,7 +136,7 @@ struct CallScan {
 };
 inline constexpr u8 scan_mem_calls = 1, scan_bit_calls = 2, scan_mem_size_load = 4;
 inline constexpr u8 scan_vector_insts = 8, scan_taken = 16;
-inline constexpr u8 wide_vector = 1, wide_zmm = 2;
+inline constexpr u8 wide_vector = 1, wide_zmm = 2, wide_known = 4;
 void list_calls(Function& f);
 void list_calls_and_global_uses(Function& f, usize n);
 void check_calls(const Function& f);

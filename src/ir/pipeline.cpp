@@ -1172,8 +1172,8 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             m.function_sizes = std::move(sizes);
         }
     }
-    bool new_noreturn = infer_noreturn(m);
-    if (level >= 2 && inline_calls(m)) {
+    bool new_noreturn = !m.optimize_size && infer_noreturn(m);
+    if (level >= 2 && !m.optimize_size && inline_calls(m)) {
         mark_allocators();
         if (!m.optimize_size) fold_unwritten_globals(m);
     }
