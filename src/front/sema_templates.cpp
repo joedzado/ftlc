@@ -10422,11 +10422,18 @@ void Parser::parse_lazy_body(Func* f) {
 }
 
 void Parser::drain_lazy() {
+    Vec<Func*> wave;
     do {
         while (!lazy_queue_.empty()) {
-            Func* f = lazy_queue_.back();
-            lazy_queue_.pop_back();
-            if (!f->body) parse_lazy(f);
+            wave.clear();
+            wave.reserve(lazy_queue_.size());
+            while (!lazy_queue_.empty()) {
+                wave.push_back(lazy_queue_.back());
+                lazy_queue_.pop_back();
+            }
+            materialize_lazy_batch(wave);
+            for (Func* f : wave)
+                if (!f->body) parse_lazy(f);
         }
         finish_polymorphism();
         if (big_zero_fill_ && !prog_.memset) prog_.memset = rt("memset");

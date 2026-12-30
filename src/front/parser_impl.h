@@ -1350,6 +1350,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         for (usize i = 0; i < ps.size() && i < args.size(); ++i) bind_template_param(ps[i].sym, arg_at(args, i));
     }
     void drain_lazy();
+    void materialize_lazy_batch(const Vec<Func*>& wave);
     void attach_late_template_definition(Func* f, bool same_params = false);
     bool same_requires_tokens(usize a, usize b, const TemplateDef* ta, const TemplateDef* tb);
     void head_tokens(const TemplateDef* td, u32 name, Vec<const Token*>& out, Vec<const Token*>& ret);

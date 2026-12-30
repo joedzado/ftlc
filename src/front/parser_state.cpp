@@ -212,6 +212,13 @@ usize Parser::materialize_lazy(usize at) {
     return start;
 }
 
+void Parser::materialize_lazy_batch(const Vec<Func*>& wave) {
+    for (Func* f : wave) {
+        if (f && !f->body && f->lazy && f->lazy->pos < toks_.size() && toks_[f->lazy->pos].kind == Tok::LazyBody)
+            f->lazy->pos = u32(materialize_lazy(f->lazy->pos));
+    }
+}
+
 bool Parser::std_alias(u32 alias, bool block) {
     usize k = peek().kind == Tok::ColonColon ? 1 : 0;
     if (peek(k).kind != Tok::Ident || peek(k).sym != S_std || peek(k + 1).kind != Tok::Semi) return false;
