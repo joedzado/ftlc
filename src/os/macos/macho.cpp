@@ -357,6 +357,7 @@ void write_macho_object(const char* path, LinkImage& img, IR::Module& m) {
         }
         String raw;
         if (auto it = m.host_imports.find(f); it != m.host_imports.end()) raw = "_" + it->second.second;
+        else if (f->name.starts_with("__ftl_import.")) raw = "_" + f->name.substr(13);
         else if (target_host_function(f->name)) raw = "_" + f->name.substr(target_host_prefixes[0].prefix.size());
         else raw = "_" + f->name;
         return undef_sym(raw, m.weak_host_imports.contains(f));
@@ -771,7 +772,12 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                     }
         mod_init_size = con.end() - mod_init_addr;
     }
-    u64 con_const_size = mod_init_size ? (mod_init_addr - con.addr) : con.data.size();
+    bool defer_obj_inits = false;
+    if (!m.shared_lib && mod_init_size > 0)
+        for (usize i = 0; i < m.globals.size(); ++i)
+            if (glob_live[i] && m.globals[i].name == "__ftl_obj_inits_bounds" && m.globals[i].size == 16)
+                defer_obj_inits = true;
+    u64 con_const_size = (mod_init_size && !defer_obj_inits) ? (mod_init_addr - con.addr) : con.data.size();
 
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
@@ -954,6 +960,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             pointer(glob_addr[i], tls_image), pointer(glob_addr[i] + 16, tcb);
             data.set(glob_addr[i] + 8, tls_size), data.set(glob_addr[i] + 24, tls_align),
                 data.set(glob_addr[i] + 32, tls_init);
+        }
+        if (defer_obj_inits && g.name == "__ftl_obj_inits_bounds" && g.size == 16) {
+            pointer(glob_addr[i], mod_init_addr);
+            pointer(glob_addr[i] + 8, mod_init_addr + mod_init_size);
         }
     }
     if (tls_init)
@@ -1224,7 +1234,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         {"__DATA_CONST", con.addr, data.addr - con.addr, off_of(con.addr), data.addr - con.addr, 3, 0x10, {}}
     );
     segs.back().sections = {{"__const", con.addr, con_const_size, off_of(con.addr), 3}};
-    if (mod_init_size > 0)
+    if (mod_init_size > 0 && !defer_obj_inits)
         segs.back().sections.push_back(
             {"__mod_init_func", mod_init_addr, mod_init_size, off_of(mod_init_addr), 3, 0x9}
         );

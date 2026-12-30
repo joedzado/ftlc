@@ -3641,7 +3641,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         link_again(prog, {}, "main");
         fatal("undefined reference to 'main'");
     }
-    if (!prog.main)
+    if (!prog.main || opt.emit_macho_obj)
     {
         auto exported = [&](const Func* f) {
             auto it = prog.host_names.find(const_cast<Func*>(f));
@@ -3650,7 +3650,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         bool by_name = opt.reactor && any_of(prog.funcs, [&](const Func* f) { return f->body && exported(f); });
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit && (!by_name || exported(f)))
-                prog.roots.push_back(f);
+                if (!contains(prog.roots, f)) prog.roots.push_back(f);
     }
     Vec<Plugin::Emitted> emitted;
     if (!emitters.empty() && !opt.emit_ir) {
@@ -3698,8 +3698,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.relocatable = opt.emit_macho_obj;
     mod.install_name = opt.install_name;
     if (opt.emit_macho_obj) {
-        StringSet export_names;
+        StringSet export_names, internal_rt_funcs;
         for (const Func* f : prog.funcs) {
+            if (f->runtime && !f->user_def && (f->attrs & Ftl::FnAttr::Internal)) {
+                internal_rt_funcs.insert(String(interner().name(f->name)));
+                continue;
+            }
             if (!f->body || (f->runtime && !f->user_def) || f->dispatcher || f->implicit
                 || (f->attrs & Ftl::FnAttr::Internal) || (f->cls && !f->is_static))
                 continue;
@@ -3713,13 +3717,17 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         auto is_rt_global_name = [](StringView gn) {
             return gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ";
         };
-        auto is_ext_rt_func = [](const IR::Function* f) {
+        auto is_ext_rt_func = [&](const IR::Function* f) {
             if (!f->is_runtime || f->user_body) return false;
-            if (f->declared_inline || f->always_inline || f->is_va) return false;
+            if (f->declared_inline || f->always_inline || f->is_va || (f->attrs & Ftl::FnAttr::Internal)) return false;
             StringView n = f->name;
+            if (internal_rt_funcs.contains(String(n))) return false;
+            if (n.find("::") != StringView::npos || n.find('<') != StringView::npos) return false;
             if (n.starts_with("__builtin_") || n.starts_with("S_IS") || n.starts_with("__ftl_cb.")
                 || n.starts_with("__ftl_export.") || n.starts_with("__ftl_fnptr") || n.starts_with("__ftl_u128_")
-                || n == "__ftl_zone_size" || n.starts_with("malloc_zone_") || n.starts_with("malloc_default_")
+                || n == "__ftl_callable_manage"
+                || n == "__ftl_zone_size" || n == "__ftl_execl" || n == "__ftl_getserv" || n == "__ftl_servent_r"
+                || n.starts_with("malloc_zone_") || n.starts_with("malloc_default_")
                 || n.starts_with("malloc_create_") || n.starts_with("malloc_destroy_") || n.starts_with("malloc_set_"))
                 return false;
             return true;
@@ -3733,18 +3741,21 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 errno_g = i32(i);
                 break;
             }
-        IR::Function* fn_errno = nullptr;
         StringSet rt_funcs, rt_vars;
-        auto need_errno = [&]() -> IR::Function* {
-            if (!fn_errno) {
-                fn_errno = new IR::Function;
-                fn_errno->name = "__ftl_errno_loc";
-                fn_errno->ret_ty = IR::Ty::I64;
-                fn_errno->is_runtime = true;
-                fn_errno->undefined = true;
-                rt_funcs.insert("__ftl_errno_loc");
+        UnorderedMap<String, IR::Function*> tls_getters;
+        auto get_tls_getter = [&](const String& gname) -> IR::Function* {
+            String fn_name = (gname == "errno") ? String("__ftl_errno_loc") : ("__ftl_tls_loc_" + gname);
+            auto [it, fresh] = tls_getters.try_emplace(fn_name, nullptr);
+            if (fresh) {
+                auto* fn = new IR::Function;
+                fn->name = fn_name;
+                fn->ret_ty = IR::Ty::I64;
+                fn->is_runtime = true;
+                fn->undefined = true;
+                rt_funcs.insert(fn_name);
+                it->second = fn;
             }
-            return fn_errno;
+            return it->second;
         };
         for (IR::Function* f : mod.funcs) {
             if (is_ext_rt_func(f)) continue;
@@ -3752,11 +3763,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 for (IR::Inst* i : b->insts) {
                     if (i->op == IR::Op::GlobalAddr && i->imm >= 0 && usize(i->imm) < mod.globals.size()) {
                         i32 gi = i32(i->imm);
-                        if (gi == errno_g) {
-                            i->set_op(IR::Op::Call);
-                            i->callee = need_errno();
-                        } else if (mod.globals[usize(gi)].tls) {
-                            if (!f->is_runtime || f->user_body) {
+                        if (mod.globals[usize(gi)].tls) {
+                            const String& gn = mod.globals[usize(gi)].name;
+                            if (!gn.empty()) {
+                                i->set_op(IR::Op::Call);
+                                i->callee = get_tls_getter(gn);
+                            } else if (!f->is_runtime || f->user_body) {
                                 if (opt.rt_pipe_fd >= 0) ::close(opt.rt_pipe_fd);
                                 ::_exit(77);
                             }
@@ -3952,21 +3964,22 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (mod.ftlc_exports_for_obj.contains(s.name) || mod.ftlc_vars_for_obj.contains(s.name)
                     || mod.obj_dylib_imports.contains(s.name))
                     continue;
-                if (has_rt_objs && s.name == "___ftl_errno_loc") {
-                    i32 errno_g = -1;
+                if (has_rt_objs && (s.name == "___ftl_errno_loc" || s.name.starts_with("___ftl_tls_loc_"))) {
+                    String target_g = (s.name == "___ftl_errno_loc") ? String("errno") : s.name.substr(15);
+                    i32 tls_gi = -1;
                     for (usize gi = 0; gi < mod.globals.size(); ++gi)
-                        if (mod.globals[gi].tls && mod.globals[gi].name == "errno") {
-                            errno_g = i32(gi);
+                        if (mod.globals[gi].tls && mod.globals[gi].name == target_g) {
+                            tls_gi = i32(gi);
                             break;
                         }
-                    if (errno_g >= 0) {
+                    if (tls_gi >= 0) {
                         auto* fn = new IR::Function;
-                        fn->name = "__ftl_errno_loc";
+                        fn->name = s.name.substr(1);
                         fn->ret_ty = IR::Ty::I64;
                         fn->is_runtime = true;
                         auto* b = fn->new_block();
                         IR::Inst* ga = fn->new_inst(IR::Op::GlobalAddr, IR::Ty::I64);
-                        ga->imm = errno_g;
+                        ga->imm = tls_gi;
                         ga->block = b;
                         b->insts.push_back(ga);
                         IR::Inst* ret = fn->new_inst(IR::Op::Ret, IR::Ty::None);
@@ -4908,6 +4921,7 @@ int compile_main(Options& opt) {
                     if (a.starts_with("-L") && a.size() > 2) continue;
                     if (a.starts_with("-std=c++") || a.starts_with("-std=gnu++")) continue;
                     if (a == "--time") continue;
+                    if (a.ends_with(".o") || a.ends_with(".a")) continue;
                     if (drop_inputs.contains(String(a))) continue;
                     cargs.push_back(String(a));
                 }

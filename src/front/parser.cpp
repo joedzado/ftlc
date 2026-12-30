@@ -194,6 +194,13 @@ Program Parser::run() {
         }
         for (const String& name : parse_setup.extra_rt_syms) {
             if (name == "__ftl_errno_loc" || name.starts_with("__darwin_")) continue;
+            if (name.starts_with("__ftl_tls_loc_")) {
+                u32 sym = interner().intern(name.substr(14));
+                demand_records(sym);
+                if (decl_open_ && pending(sym)) declare_pending(sym, 2);
+                want_v.insert(sym);
+                continue;
+            }
             u32 sym = interner().intern(name);
             demand_records(sym);
             if (decl_open_ && pending(sym)) declare_pending(sym, 2);

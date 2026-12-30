@@ -782,6 +782,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                     fatal(loc, "conflicting types for '{}' (it returns '{}', declared before with '{}')",
                           interner().name(name), Types::display(ty->base), Types::display(f->ty->base));
                 set_defaults(f, params);
+                if (cxx() && user_extern_c_ && !in_runtime() && !cur_class_) f->extern_c = true;
                 if (!force_global_) f->hidden_in = nullptr;
                 if (tu_main_lines_ && !in_runtime()) {
                     tu_funcs_.insert(f);
@@ -811,7 +812,10 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         unit_hidden_funcs_[name].push_back(f);
         return set_defaults(f, params), f;
     }
-    if (f) set_defaults(f, params), tu_funcs_.insert(f), note_fn_view(f, name, loc);
+    if (f) {
+        if (cxx() && user_extern_c_ && !in_runtime() && !cur_class_) f->extern_c = true;
+        set_defaults(f, params), tu_funcs_.insert(f), note_fn_view(f, name, loc);
+    }
     else if (f = make(); block_fn_decl_ && cxx() && !in_runtime() && !f->extern_c && !lib_set) {
         unit_hidden_funcs_[name].push_back(f);
         return f;
