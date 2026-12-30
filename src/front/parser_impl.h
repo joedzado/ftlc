@@ -762,6 +762,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool foreign_pos() const { return copied_from(pos_) < tu_start_; }
     void define_decl_only_instances();
     u32 last_function_named(u32 name);
+    Vec<u32> earlier_named_, last_named_;
     bool link_earlier_unit_instance(Func* f);
     bool link_member_specialization(Func* f);
     UnorderedMap<u32, TemplateDef*> earlier_td_seen_;

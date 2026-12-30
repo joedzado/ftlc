@@ -673,12 +673,11 @@ struct Func {
     u8 written_auto = 0;
     u8 default_cmp_fn = 0;
     u8 default_cmp_ok : 4 = 0, lib_nodiscard : 4 = 0;
-    bool address_used : 1 = false, fp_wide : 1 = false, intrinsic_member : 1 = false;
+    bool address_used : 1 = false, fp_wide : 1 = false, intrinsic_member : 1 = false, odr_used : 1 = false;
     bool may_throw = false, exc_checks = false;
     bool runtime : 1 = false, user_def : 1 = false, c_runtime : 1 = false, hides_rt : 1 = false;
     bool referenced : 1 = false, extern_c : 1 = false, body_errors : 1 = false, own_entry : 1 = false;
     bool view_kept : 1 = false, view_exact : 1 = false, exact_older : 1 = false, probe_from : 1 = false;
-    bool odr_used : 1 = false;
     bool gated : 1 = false, is_static : 1 = false, is_virtual : 1 = false, is_pure : 1 = false;
     bool is_ctor : 1 = false, is_explicit : 1 = false, is_override : 1 = false, is_final : 1 = false;
     bool xobj : 1 = false, ret_by_auto : 1 = false, const_method : 1 = false, vol_method : 1 = false;
