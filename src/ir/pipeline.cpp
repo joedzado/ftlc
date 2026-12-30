@@ -388,9 +388,9 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         GATED(loops, hoist_loop_invariants(m, f, false, &renumber));
         checked_dominance(f, "licm");
         if (GATED(loops, retire_narrow_counters(f))) eliminate_dead_code(f);
-        if (renumber && !m.optimize_size) local_value_numbering(m, f);
+        if (renumber && loops && !m.optimize_size) local_value_numbering(m, f), renumber = false;
         GATED(loops, promote_loop_loads(f));
-        if (phi_join_reloads(f, loops) && !m.optimize_size) local_value_numbering(m, f);
+        if ((renumber || phi_join_reloads(f, loops)) && !m.optimize_size) local_value_numbering(m, f);
         if (forward_stores_through_joins(f) && widen_sign_extensions(f)) eliminate_dead_code(f);
         simplify_rounds(f, m.optimize_size ? 2 : 4, false);
         if (GATED(loops, fold_loop_bound_compares(f))) clean();

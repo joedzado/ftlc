@@ -364,7 +364,8 @@ void local_value_numbering(const Module& m, Function& f) {
         u16 types = 0;
         u8 mem = 0;
     };
-    BlockMap<BlockWrites> writes_of(f);
+    bool multi_block = f.blocks.size() > 1;
+    BlockMap<BlockWrites> writes_of(multi_block ? f.blocks.size() : 0);
     struct BasedWrite {
         Inst* base;
         i64 off, w;
@@ -395,6 +396,7 @@ void local_value_numbering(const Module& m, Function& f) {
     usize max_cells = 0;
     Block* sb = nullptr;
     auto local = [&](i32 c) {
+        if (!multi_block) return;
         writes_of[sb].mem |= 2;
         auto& v = writes_of[sb].classes;
         if (!contains(v, c)) v.push_back(c);
@@ -421,27 +423,31 @@ void local_value_numbering(const Module& m, Function& f) {
                                             : i->op == Op::Syscall || (i->op == Op::VMem && !is_prefetch(i) && !local_vldn);
             if (local_vldn)
                 if (i32 c = ai.class_of(i->ops[0]); c != AliasInfo::unknown_class) local(c);
-            if (writes && grows_call(i)) writes_of[sb].mem |= 4, writes_of[sb].types |= 1u << TbaaHdr;
-            else if (writes) writes_of[sb].mem |= 5;
-            if (writes && i->op == Op::Call) ai.for_each_passed_class(i, local);
+            if (multi_block) {
+                if (writes && grows_call(i)) writes_of[sb].mem |= 4, writes_of[sb].types |= 1u << TbaaHdr;
+                else if (writes) writes_of[sb].mem |= 5;
+                if (writes && i->op == Op::Call) ai.for_each_passed_class(i, local);
+            }
             if (i->op == Op::Store || i->op == Op::MemCopy) {
                 if (i->op == Op::Store) nkeys += i->ops[1]->is_const() ? 3 + max_narrowed : 2;
                 max_cells += 9;
                 i32 c = ai.class_of(i->ops[0]);
-                if (!ai.addressable(c) && ai.escapes(c)) writes_of[sb].mem |= 4;
+                if (multi_block && !ai.addressable(c) && ai.escapes(c)) writes_of[sb].mem |= 4;
                 BaseOffset<Inst> bo;
                 if (!ai.escapes(c)) {
-                    if (i->op == Op::Store && ty_size(i->mem) <= 32 && ai.offset_of(i->ops[0]) != AliasInfo::unknown_offset)
-                        writes_of[sb].stores.push_back(i);
-                    else local(c);
+                    if (multi_block) {
+                        if (i->op == Op::Store && ty_size(i->mem) <= 32 && ai.offset_of(i->ops[0]) != AliasInfo::unknown_offset)
+                            writes_of[sb].stores.push_back(i);
+                        else local(c);
+                    }
                 } else if (i->op == Op::Store && ty_size(i->mem) <= 32
                            && based_form(rep.resolve(i->ops[0]), i->tbaa, bo))
                     based_writes.push_back({bo.base, bo.off, i64(ty_size(i->mem)), i->tbaa, sb->id});
-                else if (i->op == Op::Store && i->tbaa != TbaaAny)
+                else if (multi_block && i->op == Op::Store && i->tbaa != TbaaAny)
                     writes_of[sb].types |= u16(1u << i->tbaa);
-                else if (i->op == Op::Store && c == AliasInfo::unknown_class && heap_only(i->ops[0]))
+                else if (multi_block && i->op == Op::Store && c == AliasInfo::unknown_class && heap_only(i->ops[0]))
                     writes_of[sb].mem |= 8;
-                else writes_of[sb].mem |= 1;
+                else if (multi_block) writes_of[sb].mem |= 1;
             }
         }
         typed |= any_typed;
