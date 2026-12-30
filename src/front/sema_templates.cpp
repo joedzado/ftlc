@@ -12571,34 +12571,42 @@ bool Parser::trivially_default_constructible(Type* t, bool deleted_ok, bool with
     if (!t->is_struct()) return trivial_copy_type(t) && (!with_dtor || trivially_destructible(t));
     complete_lazy(t);
     StructDef* sd = t->sd;
+    u8 shift = u8((deleted_ok ? 2 : 0) + (with_dtor ? 4 : 0));
+    if (sd->complete && sd->settled) {
+        if (u8 v = (sd->tdc_memo >> shift) & 3) return v == 2;
+    }
+    auto finish = [&](bool r) {
+        if (sd->complete && sd->settled) sd->tdc_memo = u8((sd->tdc_memo & ~(3u << shift)) | ((r ? 2u : 1u) << shift));
+        return r;
+    };
     if (sd->polymorphic || !sd->vbases.empty() || sd->inherit_ctors || sd->lib_base
         || (deleted_default_ctors_.contains(sd) && !deleted_ok) || (sd->const_fields && !deleted_ok)
         || (with_dtor && !trivially_destructible(t)))
-        return false;
+        return finish(false);
     bool any = deleted_ctor_classes_.contains(sd), dflt = false;
     for (Func* m : sd->methods.all()) {
         if (!m->is_ctor) continue;
         any = true;
         if (!takes_no_args(m) || outranked_ctor(m)) continue;
-        if (!m->defaulted) return false;
+        if (!m->defaulted) return finish(false);
         dflt = true;
     }
     if (!dflt)
         for (TemplateDef* td : sd->member_templates) {
             Vec<Expr*> none;
             Vec<TArg> bound;
-            if (td->is_ctor && !td->deleted && softly([&] { return deduce(td, none, bound); })) return false;
+            if (td->is_ctor && !td->deleted && softly([&] { return deduce(td, none, bound); })) return finish(false);
         }
-    if (any && !dflt && !(deleted_ok && deleted_default_ctors_.contains(sd))) return false;
+    if (any && !dflt && !(deleted_ok && deleted_default_ctors_.contains(sd))) return finish(false);
     for (const BaseSpec& b : sd->bases)
-        if (!trivially_default_constructible(b.ty, deleted_ok, with_dtor)) return false;
+        if (!trivially_default_constructible(b.ty, deleted_ok, with_dtor)) return finish(false);
     for (const Field& f : sd->fields) {
-        if (f.init || f.init_pos) return false;
+        if (f.init || f.init_pos) return finish(false);
         if (f.variant) continue;
         if (!f.ty || (f.ty->kind == TypeKind::Ref ? !deleted_ok : !trivially_default_constructible(f.ty, deleted_ok, with_dtor)))
-            return false;
+            return finish(false);
     }
-    return true;
+    return finish(true);
 }
 
 bool Parser::implicit_move_suppressed(StructDef* sd) {

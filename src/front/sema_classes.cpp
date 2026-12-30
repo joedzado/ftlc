@@ -5276,19 +5276,25 @@ bool Parser::zero_default_ctor(Type* cls, int depth) {
         || !cls->sd->vbases.empty() || cls->sd->lib_base || cls->sd->is_closure || depth > 8
         || deleted_default_ctors_.contains(cls->sd))
         return false;
+    StructDef* zsd = cls->sd;
+    if (zsd->settled && zsd->zdc_memo) return zsd->zdc_memo == 2;
+    auto zret = [&](bool r) {
+        if (zsd->settled) zsd->zdc_memo = r ? 2 : 1;
+        return r;
+    };
     bool declared = false, dflt = false;
     for (Func* m : cls->sd->methods) {
         if (!m->is_ctor || m->implicit) continue;
         declared = true;
-        if (m->defaulted && m->ty->params.size() == m->hidden && m->access) return false;
+        if (m->defaulted && m->ty->params.size() == m->hidden && m->access) return zret(false);
         dflt |= m->defaulted && m->ty->params.size() == m->hidden;
         if (m->defaulted) continue;
-        if (m->defaults_from(0)) return false;
+        if (m->defaults_from(0)) return zret(false);
     }
-    if (declared && !dflt) return false;
-    if (any_of(cls->sd->member_templates, &TemplateDef::is_ctor)) return false;
+    if (declared && !dflt) return zret(false);
+    if (any_of(cls->sd->member_templates, &TemplateDef::is_ctor)) return zret(false);
     for (const BaseSpec& b : cls->sd->bases)
-        if (b.is_virtual || !zero_default_ctor(b.ty, depth + 1)) return false;
+        if (b.is_virtual || !zero_default_ctor(b.ty, depth + 1)) return zret(false);
     auto zero = [](auto& self, const Expr* e) -> bool {
         switch (e->kind) {
             case ExprKind::Int: return e->ival == 0;
@@ -5298,22 +5304,22 @@ bool Parser::zero_default_ctor(Type* cls, int depth) {
         }
     };
     for (const Field& f : cls->sd->fields) {
-        if (f.variant || f.bit_width || f.uses_this || f.ty->kind == TypeKind::Ref || f.is_const) return false;
+        if (f.variant || f.bit_width || f.uses_this || f.ty->kind == TypeKind::Ref || f.is_const) return zret(false);
         Type* t = f.ty->elem();
-        if (f.init_pos && !f.init) return false;
+        if (f.init_pos && !f.init) return zret(false);
         if (f.init) {
-            if (!t->is_scalar()) return false;
+            if (!t->is_scalar()) return zret(false);
             if (f.init->kind == ExprKind::InitList) {
                 for (const Expr* a : f.init->args())
-                    if (a->kind == ExprKind::InitList || !zero(zero, a)) return false;
+                    if (a->kind == ExprKind::InitList || !zero(zero, a)) return zret(false);
             } else if (f.ty->kind == TypeKind::Array || !zero(zero, f.init)) {
-                return false;
+                return zret(false);
             }
         } else if (t->is_scalar() || !zero_default_ctor(t, depth + 1)) {
-            return false;
+            return zret(false);
         }
     }
-    return true;
+    return zret(true);
 }
 
 bool Parser::padding_free(Type* t, int depth) {
