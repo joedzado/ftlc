@@ -1047,13 +1047,73 @@ class Lowerer {
     Vec<Inst*> setjmps_;
     Vec<Inst*> setjmp_marks_;
 
+    static void fnv_mix(u64& h1, u64& h2, const void* data, usize n) {
+        const auto* p = static_cast<const u8*>(data);
+        for (usize i = 0; i < n; ++i) {
+            h1 = (h1 ^ p[i]) * 1099511628211ull;
+            h2 = (h2 ^ u64(p[i] + 0x9du)) * 1099511628211ull;
+        }
+        h1 = (h1 ^ 0xffu) * 1099511628211ull;
+        h2 = (h2 ^ 0x5au) * 1099511628211ull;
+    }
+    static void fnv_str(u64& h1, u64& h2, StringView sv) { fnv_mix(h1, h2, sv.data(), sv.size()); }
+    static void fnv_u32(u64& h1, u64& h2, u32 v) { fnv_mix(h1, h2, &v, sizeof(v)); }
+    static void hash_type(u64& h1, u64& h2, const Type* t, int depth = 0) {
+        if (!t || depth > 16) {
+            fnv_u32(h1, h2, 0xdeadbeefu);
+            return;
+        }
+        fnv_u32(h1, h2, u32(t->kind));
+        fnv_u32(h1, h2, (depth == 0 ? 0u : u32(t->cv)) | (u32(t->fn_const) << 9) | (u32(t->mref) << 10));
+        fnv_u32(h1, h2, t->size);
+        if (t->kind == TypeKind::Array) fnv_u32(h1, h2, u32(t->count));
+        if (t->sd) {
+            fnv_u32(h1, h2, 0x5344u);
+            u32 sn = t->sd->linkage_name ? t->sd->linkage_name : t->sd->name;
+            fnv_str(h1, h2, interner().name(sn));
+        } else {
+            if (t->base) hash_type(h1, h2, t->base, depth + 1);
+            if (!t->params.empty()) {
+                fnv_u32(h1, h2, u32(t->params.size()));
+                for (const Type* p : t->params) hash_type(h1, h2, p, depth + 1);
+            }
+        }
+    }
+    static String cxx_mangle_func(const Func* f) {
+        u64 h1 = 14695981039346656037ull, h2 = 0x9e3779b97f4a7c15ull;
+        if (f->cls) hash_type(h1, h2, f->cls);
+        u32 flags = u32(f->is_ctor) | (u32(f->is_static) << 1) | (u32(f->const_method) << 2)
+                  | (u32(f->ref_qual) << 3) | (u32(f->ty && f->ty->variadic) << 5);
+        fnv_u32(h1, h2, flags);
+        fnv_str(h1, h2, interner().name(f->name));
+        if (f->ty) {
+            fnv_u32(h1, h2, u32(f->ty->params.size() > f->hidden ? f->ty->params.size() - f->hidden : 0));
+            for (usize i = f->hidden; i < f->ty->params.size(); ++i) hash_type(h1, h2, f->ty->params[i]);
+        }
+        static constexpr char hex[] = "0123456789abcdef";
+        String out = "__ftl_cxx_";
+        out.reserve(42);
+        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h1 >> s) & 0xfu]);
+        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h2 >> s) & 0xfu]);
+        return out;
+    }
+
     Function* make_ir_function(Func* f) {
         Function* irf = arena().make<Function>();
-        irf->name = String(interner().name(f->name));
+        const bool cxx_shard_fn = opts_.relocatable && (f->cls || f->ns) && !f->extern_c && !f->runtime
+                               && !f->dispatcher && !f->fp_thunk && !(f->attrs & FnAttr::Internal);
+        if (cxx_shard_fn) {
+            irf->name = cxx_mangle_func(f);
+        } else {
+            StringView n = interner().name(f->name);
+            if (f->extern_c)
+                if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+            irf->name = String(n);
+        }
         irf->ret_ty = f->ty->base->is_aggregate() ? Ty::None : abi_ty(f->ty->base);
         irf->ret_bool = f->ty->base->kind == TypeKind::Bool;
         for (Type* p : f->ty->params) irf->params.push_back(abi_ty(p));
-        if (f->body && f->ty->base->is_aggregate() && !f->ty->params.empty()
+        if ((f->body || cxx_shard_fn) && f->ty->base->is_aggregate() && !f->ty->params.empty()
             && f->ty->params[0]->kind == TypeKind::Ptr) {
             irf->reg_ret = target_is_x64 && (f->attrs & FnAttr::Naked) ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
                                                                          : reg_ret_pieces(f->ty->base, irf->ret_pieces, 16);
@@ -1061,7 +1121,7 @@ class Lowerer {
             irf->ret_align = u8(std::min<u32>(f->ty->base->align, 16));
             irf->sret_size = f->ty->base->size;
         }
-        if (f->body && !f->va && !f->dispatcher && !f->runtime)
+        if ((f->body || cxx_shard_fn) && !f->va && !f->dispatcher && !f->runtime)
             for (usize i = f->hidden; i < f->ty->params.size(); ++i) {
                 Type* p = f->ty->params[i];
                 SmallVec<Function::RetPiece, 2> ps;

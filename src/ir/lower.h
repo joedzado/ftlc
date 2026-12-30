@@ -23,6 +23,7 @@ struct LowerOptions {
     bool nonnull = false;
     bool link = false;
     bool has_dylibs = false;
+    bool relocatable = false;
     const Vec<String>* units = nullptr;
     UnorderedSet<const Func*>* reached = nullptr;
     Vec<UndefinedUse>* undefined = nullptr;

@@ -3684,6 +3684,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
     lo.has_dylibs = !opt.dylibs.empty() || !opt.native_obj_inputs.empty() || (native_objs && !native_objs->empty()) || opt.shared_lib;
+    lo.relocatable = opt.emit_macho_obj;
 #if defined(FTL_OS_MACOS)
     Vec<Pair<const Ftl::Var*, Ftl::Func*>> undefined_vars;
     if (lo.link && lo.has_dylibs) lo.undefined_vars = &undefined_vars;
@@ -3711,9 +3712,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (n.empty() || n == "main" || n.starts_with("__ftl_")) continue;
             export_names.insert(String(n));
         }
-        for (IR::Function* f : mod.funcs)
-            if ((!f->is_runtime || f->user_body) && !f->blocks.empty() && export_names.contains(f->name))
+        for (IR::Function* f : mod.funcs) {
+            bool is_cxx_export = f->name.starts_with("__ftl_cxx_") && !f->declared_inline && !f->in_class;
+            if ((!f->is_runtime || f->user_body) && !f->blocks.empty() && (export_names.contains(f->name) || is_cxx_export))
                 mod.host_exports.push_back({f, f->name});
+        }
         auto is_rt_global_name = [](StringView gn) {
             return gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ";
         };
@@ -3725,7 +3728,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (n.find("::") != StringView::npos || n.find('<') != StringView::npos) return false;
             if (n.starts_with("__builtin_") || n.starts_with("S_IS") || n.starts_with("__ftl_cb.")
                 || n.starts_with("__ftl_export.") || n.starts_with("__ftl_fnptr") || n.starts_with("__ftl_u128_")
-                || n == "__ftl_callable_manage"
+                || n == "__ftl_callable_manage" || n == "__ftl_warn" || n.starts_with("__ftl_rx_")
                 || n == "__ftl_zone_size" || n == "__ftl_execl" || n == "__ftl_getserv" || n == "__ftl_servent_r"
                 || n.starts_with("malloc_zone_") || n.starts_with("malloc_default_")
                 || n.starts_with("malloc_create_") || n.starts_with("malloc_destroy_") || n.starts_with("malloc_set_"))
@@ -3815,14 +3818,30 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         erase_if(mod.funcs, [&](const IR::Function* f) { return f != mod.main && f->blocks.empty(); });
     }
+    auto cxx_var_sym = [](StringView gn) -> String {
+        if (gn.find("::") == StringView::npos && gn.find_first_of(".<> ") == StringView::npos) return String(gn);
+        u64 h1 = 14695981039346656037ull, h2 = 0x9e3779b97f4a7c15ull;
+        for (char c : gn) {
+            h1 = (h1 ^ u8(c)) * 1099511628211ull;
+            h2 = (h2 ^ u8(c + 0x9du)) * 1099511628211ull;
+        }
+        static constexpr char hex[] = "0123456789abcdef";
+        String out = "__ftl_var_";
+        out.reserve(42);
+        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h1 >> s) & 0xfu]);
+        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h2 >> s) & 0xfu]);
+        return out;
+    };
     if (opt.shared_lib && opt.exports.empty()) {
         for (const Ftl::Var* g : prog.globals) {
             if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static)
                 continue;
-            if (!prog.external_vars.contains(g)) continue;
             StringView gn = interner().name(g->name);
-            if (gn.empty() || gn.starts_with("__") || gn.find_first_of(".<> :") != StringView::npos) continue;
-            mod.host_var_exports.push_back({g->id, String(gn)});
+            if (gn.empty() || gn.starts_with("__")) continue;
+            bool is_cxx_member = opt.emit_macho_obj && gn.find("::") != StringView::npos && gn.find('.') == StringView::npos;
+            if (!is_cxx_member && !prog.external_vars.contains(g)) continue;
+            if (!opt.emit_macho_obj && gn.find_first_of(".<> :") != StringView::npos) continue;
+            mod.host_var_exports.push_back({g->id, opt.emit_macho_obj ? cxx_var_sym(gn) : String(gn)});
         }
     }
     if (native_objs) {
@@ -4031,7 +4050,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
     if (opt.emit_macho_obj) {
         for (const auto& [v, _] : undefined_vars)
-            mod.host_var_imports[v->id] = {"", String(interner().name(v->name))};
+            mod.host_var_imports[v->id] = {"", cxx_var_sym(interner().name(v->name))};
         undefined_vars.clear();
         undefined_uses.clear();
     }
