@@ -371,10 +371,13 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             clean();
             if (remove_empty_counted_loops(f)) clean();
         }
+        bool folded_any_loop = false;
         for (int r = 0; r < 8 && GATED(loops, fold_counting_loops(f)); ++r) {
+            folded_any_loop = true;
             clean();
             for (int j = 0; j < 3 && if_convert(f, vectors_free(m, f)); ++j) clean();
         }
+        if (folded_any_loop) loops = has_cycle(f, true);
         propagate_equalities(f);
         local_value_numbering(m, f);
         bool renumber = false;
@@ -436,7 +439,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             if_convert_rounds(2);
         }
-        if (GATED(loops, evaluate_constant_loops(f))) clean();
+        if (GATED(loops, evaluate_constant_loops(f))) clean(), loops = has_cycle(f, true);
         if (fold_ranged_checks(f)) clean();
         if (bool signs = false; fold_dominated_branches(f, !m.null_checks, &signs)) {
             if (signs) simplify(f);
@@ -521,6 +524,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             }
             if (full && GATED(has_equality_chain(f), merge_equality_chains(f)))
                 simplify_cfg(f), eliminate_dead_code(f);
+            if (full) loops = has_cycle(f, true);
         }
         if (!m.optimize_size && GATED(loops, promote_loop_memory(m, f))) {
             simplify_cfg(f);

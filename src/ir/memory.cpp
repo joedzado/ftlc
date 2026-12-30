@@ -43,7 +43,14 @@ static void offsets_from_bases(Function& f, Vec<P>& base, Vec<i64>& off) {
 
 bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
     bool any = false;
-    InstMap<u8> vec_local_kind(f);
+    Vec<u8> vec_local_kind;
+    auto set_vk = [&](const Inst* inst, u8 vk) {
+        if (vec_local_kind.empty()) vec_local_kind.assign(usize(f.next_id), 0);
+        vec_local_kind[usize(inst->id)] = vk;
+    };
+    auto get_vk = [&](const Inst* inst) -> u8 {
+        return !vec_local_kind.empty() && usize(inst->id) < vec_local_kind.size() ? vec_local_kind[usize(inst->id)] : 0;
+    };
     bool any_v128 = false, any_wide = false, any_small_copy = false;
     auto local_base = [](const Inst* a) -> const Inst* {
         if (a->op == Op::Alloca) return a;
@@ -68,14 +75,14 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
         if (i->op == Op::MemCopy && i->imm > 0 && (copy_blocks.empty() || copy_blocks.back() != i->block))
             copy_blocks.push_back(i->block);
         if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V128 && i->ops[0]->op == Op::Alloca)
-            vec_local_kind[i->ops[0]] = 1, any_v128 = true;
+            set_vk(i->ops[0], 1), any_v128 = true;
         else if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V256 && i->ops[0]->op == Op::Alloca)
-            vec_local_kind[i->ops[0]] = 2, any_wide = true;
+            set_vk(i->ops[0], 2), any_wide = true;
         else if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V512 && i->ops[0]->op == Op::Alloca)
-            vec_local_kind[i->ops[0]] = 3, any_wide = true;
+            set_vk(i->ops[0], 3), any_wide = true;
         else if (i->op == Op::MemCopy && i->align() == 16 && i->imm == 16)
             for (Inst* o : i->ops)
-                if (o->op == Op::Alloca) vec_local_kind[o] = 1, any_v128 = true;
+                if (o->op == Op::Alloca) set_vk(o, 1), any_v128 = true;
     }
     for (bool more = (any_v128 || any_wide) && !copy_blocks.empty(); more;) {
         more = false;
@@ -85,8 +92,9 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
                     || m->ops[0]->op != Op::Alloca || m->ops[1]->op != Op::Alloca)
                     continue;
                 u8 vk = m->imm == 16 ? 1 : m->imm == 32 ? 2 : 3;
-                u8 &d = vec_local_kind[m->ops[0]], &s = vec_local_kind[m->ops[1]];
-                if ((d == vk) != (s == vk) && !(d && s)) d = s = vk, more = true, any_v128 |= vk == 1;
+                u8 d = get_vk(m->ops[0]), s = get_vk(m->ops[1]);
+                if ((d == vk) != (s == vk) && !(d && s))
+                    set_vk(m->ops[0], vk), set_vk(m->ops[1], vk), more = true, any_v128 |= vk == 1;
             }
     }
     for (Block* b : f.blocks) {
@@ -100,7 +108,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
                 Inst* a = st->ops[0];
                 off = 0;
                 if (a->op == Op::Add && a->ops[1]->is_const()) off = a->ops[1]->imm, a = a->ops[0];
-                return a->op == Op::Alloca && vec_local_kind[a] == 1 && within(off, ty_size(st->mem), 0, 16) ? a : nullptr;
+                return a->op == Op::Alloca && get_vk(a) == 1 && within(off, ty_size(st->mem), 0, 16) ? a : nullptr;
             };
             i64 off;
             Inst* a = zero_at(v[k], off);
@@ -253,7 +261,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             }
             for (u8 vk = 1; vk <= 3; ++vk)
                 if (m->imm == 8 << vk && m->align() < m->imm
-                    && (vec_local_kind[m->ops[0]] == vk || vec_local_kind[m->ops[1]] == vk))
+                    && (get_vk(m->ops[0]) == vk || get_vk(m->ops[1]) == vk))
                     m->set_align(u64(m->imm));
             Inst* dst = m->ops[0];
             Inst* src = m->ops[1];

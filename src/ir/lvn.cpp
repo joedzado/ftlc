@@ -1262,6 +1262,22 @@ static bool interchangeable(Inst* a, Inst* b) {
 }
 
 void propagate_equalities(Function& f) {
+    bool any_cand = false;
+    for (Block* p : f.blocks) {
+        Inst* t = p->terminator();
+        if (!t || t->op != Op::CondBr || p->succs.size() != 2 || p->succs[0] == p->succs[1]) continue;
+        Inst* c = t->ops[0];
+        if ((c->op != Op::Eq && c->op != Op::Ne) || c->ops.size() != 2) continue;
+        Block* s = p->succs[c->op == Op::Eq ? 0 : 1];
+        if (s->preds.size() != 1) continue;
+        Inst* a = c->ops[0];
+        Inst* b = c->ops[1];
+        if (a->ty != b->ty || (a->ty != Ty::I32 && a->ty != Ty::I64) || a == b || a->is_const() || b->is_const())
+            continue;
+        any_cand = true;
+        break;
+    }
+    if (!any_cand) return;
     compute_rpo(f);
     compute_dominators(f);
     i64 budget = i64(4 * function_size(f) + 1000);
