@@ -3564,6 +3564,10 @@ const Vec<Func*>& Parser::methods_named_plain(StructDef* sd, u32 name) {
 
 const Vec<TemplateDef*>& Parser::member_templates_named(StructDef* sd, u32 name) {
     lazy_named(sd, name);
+    if (name == S_assign) {
+        static const u32 sym_tassign = interner().intern("__ftl_tmpl_assign");
+        lazy_named(sd, sym_tassign);
+    }
     if (sd->member_templates.empty()) return no_templates_;
     MethodIndex*& ix = sd->method_index;
     if (!ix) ix = arena().make<MethodIndex>();
@@ -3861,6 +3865,8 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
     const AdlSet& as = adl_set(args);
     const Vec<u32>& nss = as.nss;
     const auto& work = as.classes;
+    for (Type* c : work)
+        if (c->sd) lazy_named(c->sd, sym);
     bool lib_class = as.lib_class;
     bool only_friends = seen && seen->kind == EntryKind::Func;
     for (const Func* f = only_friends ? static_cast<const Func*>(seen->p) : nullptr; f; f = f->next_overload)
@@ -3955,8 +3961,9 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
         }
     }
     for (usize i = 0; i < work.size(); ++i) {
-        if (!work[i]->sd || work[i]->sd->member_templates.empty()) continue;
+        if (!work[i]->sd) continue;
         lazy_named(work[i]->sd, sym);
+        if (work[i]->sd->member_templates.empty()) continue;
         const auto& ts = work[i]->sd->member_templates;
         for (usize k = 0, n = ts.size(); k < n && k < ts.size(); ++k) {
             TemplateDef* td = ts[k];

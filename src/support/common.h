@@ -352,6 +352,7 @@ class Interner {
     }
     [[gnu::noinline]] static u64 hash_call(StringView s) { return hash(s); }
     u32 intern(StringView s) { return intern_hashed(s, hash_call(s)); }
+    u32 intern_user(StringView s) { return intern_above_base(s, hash_call(s)); }
     u32 intern_hashed(StringView s, u64 h) {
         if (i64 id = find_in_layers(s, h); id >= 0) return u32(id);
         return add(s, h);

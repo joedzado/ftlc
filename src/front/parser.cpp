@@ -2228,13 +2228,34 @@ u32 Parser::last_function_named(u32 name) {
 }
 
 bool Parser::link_earlier_unit_instance(Func* f) {
+    auto fn_ty_key = [](u32 name, const Type* ty) -> u64 {
+        u64 h = (u64(name) * 0x9e3779b97f4a7c15ULL) ^ (ty ? u64(ty->params.size()) : 0);
+        if (ty) {
+            h = (h ^ u64(ty->base ? u8(ty->base->kind) : 0)) * 1099511628211ULL;
+            for (const Type* p : ty->params) {
+                u64 v = p ? (p->is_struct() && p->sd ? u64(p->sd->name) : u64(u8(p->kind))) : 0;
+                h = (h ^ v) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
     for (; earlier_inst_scan_ < prog_.funcs.size(); ++earlier_inst_scan_) {
         Func* x = prog_.funcs[earlier_inst_scan_];
         if (!x->inst_of || x->runtime) continue;
         auto [it, fresh] = earlier_td_seen_.try_emplace(x->name, x->inst_of);
-        if (!fresh && it->second != x->inst_of) earlier_td_multi_.insert(x->name);
+        if (!fresh && it->second != x->inst_of && earlier_td_multi_.insert(x->name).second) {
+            earlier_inst_by_ty_.clear();
+            earlier_body_scan_ = 0;
+        }
     }
     if (!earlier_td_multi_.contains(f->name)) return false;
+    for (; earlier_body_scan_ < prog_.funcs.size(); ++earlier_body_scan_) {
+        Func* x = prog_.funcs[earlier_body_scan_];
+        if (x->inst_of && !x->runtime && earlier_td_multi_.contains(x->name))
+            earlier_inst_by_ty_[fn_ty_key(x->name, x->ty)].push_back(x);
+    }
+    auto bit = earlier_inst_by_ty_.find(fn_ty_key(f->name, f->ty));
+    if (bit == earlier_inst_by_ty_.end()) return false;
     auto key = [&](Func* x) -> const String& {
         static const String q("?");
         if (auto it = func_inst_key_.find(x); it != func_inst_key_.end()) return it->second;
@@ -2242,22 +2263,19 @@ bool Parser::link_earlier_unit_instance(Func* f) {
             if (i == x) return func_inst_key_[x] = k;
         return q;
     };
-    Vec<Func*> named;
-    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i]) {
-        Func* g = prog_.funcs[i];
-        if (g != f && g->inst_of && g->inst_of != f->inst_of && g->body && !g->runtime && same_type(g->ty, f->ty))
-            named.push_back(g);
-    }
-    if (named.empty()) return false;
-    reverse(named);
-    String sig = Types::signature(f), fk = key(f);
-    for (Func* g : named)
+    String sig, fk;
+    for (Func* g : bit->second) {
+        if (g == f || g->name != f->name || !g->inst_of || g->inst_of == f->inst_of || !g->body || g->runtime
+            || !same_type(g->ty, f->ty))
+            continue;
+        if (sig.empty()) sig = Types::signature(f), fk = key(f);
         if (Types::signature(g) == sig && key(g) == fk) {
             f->link = g;
             f->lazy = nullptr;
             use(g);
             return true;
         }
+    }
     return false;
 }
 

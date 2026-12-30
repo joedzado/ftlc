@@ -177,7 +177,7 @@ static u32 instance_name(const TemplateDef* td, const String& key) {
     if (key.size() > 128) name += '#', name += hash128(key).hex();
     else name += key;
     name += '>';
-    return interner().intern(name);
+    return td->runtime ? interner().intern(name) : interner().intern_user(name);
 }
 
 namespace {
@@ -11833,6 +11833,12 @@ bool Parser::match_partial(TemplateDef* td, TemplateDef* ps, const Vec<TArg>& ar
                 }
             }
         } else {
+            if (!pat[i].ty && !pat[i].vph && !pat[i].tt() && !pat[i].obj() && !pat[i].fn()
+                && !args[i].ty && !args[i].vph && !args[i].tt() && !args[i].obj() && !args[i].fn()
+                && pat[i].value != args[i].value) {
+                ok = false;
+                break;
+            }
             verify = true;
         }
     }
@@ -11929,15 +11935,29 @@ void Parser::add_member_partial(TemplateDef* m, TemplateDef* ps, Type* owner) {
 }
 
 TemplateDef* Parser::pick_partial(TemplateDef* td, const Vec<TArg>& args, Vec<TArg>& out) {
+    TemplateDef* first_ps = nullptr;
+    Vec<TArg> first_o;
     Vec<Pair<TemplateDef*, Vec<TArg>>> m;
     for (TemplateDef* ps : td->partials)
-        if (Vec<TArg> o; match_partial(td, ps, args, o)) m.push_back({ps, std::move(o)});
-    if (m.empty()) {
+        if (Vec<TArg> o; match_partial(td, ps, args, o)) {
+            if (!first_ps) {
+                first_ps = ps;
+                first_o = std::move(o);
+            } else {
+                if (m.empty()) m.push_back({first_ps, std::move(first_o)});
+                m.push_back({ps, std::move(o)});
+            }
+        }
+    if (!first_ps) {
         auto exact = [](const TArg& a) { return a.fn() && a.fn()->is_noexcept && !a.fn_throws; };
         if (none_of(args, exact)) return nullptr;
         Vec<TArg> plain = args;
         for (TArg& a : plain) a.fn_throws |= exact(a);
         return pick_partial(td, plain, out);
+    }
+    if (m.empty()) {
+        out = std::move(first_o);
+        return first_ps;
     }
     usize best = 0;
     auto order = [&](usize i, usize j) {

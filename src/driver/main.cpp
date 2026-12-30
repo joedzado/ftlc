@@ -5310,16 +5310,20 @@ int compile_main(Options& opt) {
         if (n_cxx >= 8 && opt.opt_level > 0 && !std::getenv("FTLC_NO_CXX_SHARD")) {
             if (const char* env_s = std::getenv("FTLC_CXX_SHARDS")) {
                 int v = std::atoi(env_s);
-                if (v >= 1 && v <= 8) cxx_shards = usize(v);
+                if (v >= 1 && v <= 32) cxx_shards = usize(v);
             }
         }
         if (do_c_shard || cxx_shards > 1) {
+            Vec<String> canon_inputs;
+            canon_inputs.reserve(opt.inputs.size());
+            for (const char* in : opt.inputs) canon_inputs.push_back(canonical_path(in));
+            const bool has_env_threads = std::getenv("FTLC_THREADS") != nullptr;
             auto spawn_shard = [&](const StringSet& keep_paths, bool is_c_shard, const char* threads_str,
                                    usize shard_idx, Vec<Options::ChildShard>& out) -> bool {
                 StringSet drop_inputs;
-                for (const char* in : opt.inputs)
-                    if (!keep_paths.contains(String(in)) && !keep_paths.contains(canonical_path(in)))
-                        drop_inputs.insert(String(in));
+                for (usize ii = 0; ii < opt.inputs.size(); ++ii)
+                    if (!keep_paths.contains(String(opt.inputs[ii])) && !keep_paths.contains(canon_inputs[ii]))
+                        drop_inputs.insert(String(opt.inputs[ii]));
                 int pfd[2];
                 if (::pipe(pfd) != 0) return false;
                 String cobj = Ftl::temp_root() + "/ftlc-shard-" + std::to_string(getpid()) + "-"
@@ -5348,14 +5352,25 @@ int compile_main(Options& opt) {
                 cargv.reserve(cargs.size() + 1);
                 for (String& s : cargs) cargv.push_back(s.data());
                 cargv.push_back(nullptr);
-                pid_t pid = ::fork();
-                if (pid == 0) {
-                    ::close(pfd[0]);
-                    if (!std::getenv("FTLC_THREADS")) ::setenv("FTLC_THREADS", threads_str, 0);
-                    ::execvp(main_argv[0], cargv.data());
-                    ::_exit(127);
+                posix_spawn_file_actions_t fa;
+                posix_spawn_file_actions_init(&fa);
+                posix_spawn_file_actions_addclose(&fa, pfd[0]);
+                for (const auto& cs : out)
+                    if (cs.pipe_fd >= 0) posix_spawn_file_actions_addclose(&fa, cs.pipe_fd);
+                Vec<char*> cenv;
+                String thr_kv;
+                char* const* envp = environ;
+                if (!has_env_threads) {
+                    thr_kv = String("FTLC_THREADS=") + threads_str;
+                    for (char** e = environ; e && *e; ++e) cenv.push_back(*e);
+                    cenv.push_back(thr_kv.data());
+                    cenv.push_back(nullptr);
+                    envp = cenv.data();
                 }
-                if (pid > 0) {
+                pid_t pid = -1;
+                int rc = posix_spawnp(&pid, main_argv[0], &fa, nullptr, cargv.data(), envp);
+                posix_spawn_file_actions_destroy(&fa);
+                if (rc == 0 && pid > 0) {
                     ::close(pfd[1]);
                     out.push_back({pid, pfd[0], cobj, !is_c_shard});
                     return true;
@@ -5386,25 +5401,6 @@ int compile_main(Options& opt) {
                 auto unit_weight = [](const Unit* u) -> u64 {
                     return 16384 + std::min<u64>(u->src.size(), 262144);
                 };
-                // Find longest common directory prefix across all C++ units to identify top-level subtrees.
-                String common_dir;
-                for (const Unit* u : cxx_list) {
-                    usize sl = u->path.rfind('/');
-                    String d = sl == String::npos ? String() : u->path.substr(0, sl + 1);
-                    if (common_dir.empty() && u == cxx_list.front()) common_dir = d;
-                    else {
-                        usize k = 0, lim = min(common_dir.size(), d.size());
-                        while (k < lim && common_dir[k] == d[k]) ++k;
-                        while (k > 0 && common_dir[k - 1] != '/') --k;
-                        common_dir.resize(k);
-                    }
-                }
-                auto subtree_of = [&](const String& p) -> String {
-                    StringView v = p;
-                    if (v.starts_with(common_dir)) v.remove_prefix(common_dir.size());
-                    usize sl = v.find('/');
-                    return sl == StringView::npos ? String() : String(v.substr(0, sl));
-                };
                 // Put any file likely defining main() into bucket 0 (parent).
                 auto has_main_def = [](const String& s) -> bool {
                     for (usize p = 0; (p = s.find("main", p)) != String::npos; p += 4) {
@@ -5416,12 +5412,10 @@ int compile_main(Options& opt) {
                     return false;
                 };
                 Vec<const Unit*> rest;
-                String main_tree;
                 for (const Unit* u : cxx_list) {
                     if (has_main_def(u->src)) {
                         buckets[0].push_back(u);
                         bucket_cost[0] += unit_weight(u);
-                        if (main_tree.empty()) main_tree = subtree_of(u->path);
                     } else {
                         rest.push_back(u);
                     }
@@ -5432,12 +5426,11 @@ int compile_main(Options& opt) {
                     u64 wa = unit_weight(a), wb = unit_weight(b);
                     return wa != wb ? wa > wb : a->path < b->path;
                 });
+                const usize start_b = (cxx_shards >= 8 && !buckets[0].empty() && rest.size() >= cxx_shards) ? 1 : 0;
                 for (const Unit* u : rest) {
-                    usize best = 0;
-                    u64 best_score = ~u64{0};
-                    for (usize b = 0; b < cxx_shards; ++b) {
-                        if (bucket_cost[b] < best_score) best_score = bucket_cost[b], best = b;
-                    }
+                    usize best = start_b;
+                    for (usize b = start_b + 1; b < cxx_shards; ++b)
+                        if (bucket_cost[b] < bucket_cost[best]) best = b;
                     buckets[best].push_back(u);
                     bucket_cost[best] += unit_weight(u);
                 }
@@ -5447,14 +5440,101 @@ int compile_main(Options& opt) {
                 }
                 for (const Unit* u : buckets[0]) parent_units.push_back(*u);
                 const char* child_threads = cxx_shards >= 5 ? "2" : (cxx_shards >= 3 ? "3" : "5");
-                for (usize b = 1; b < buckets.size() && ok; ++b) {
-                    if (buckets[b].empty()) continue;
-                    StringSet keep;
-                    for (const Unit* u : buckets[b]) {
-                        keep.insert(u->path);
-                        if (!u->shown.empty()) keep.insert(u->shown);
+                Vec<usize> active_b;
+                for (usize b = 1; b < buckets.size(); ++b)
+                    if (!buckets[b].empty()) active_b.push_back(b);
+                const usize nb = active_b.size();
+                if (nb > 0) {
+                    Vec<int> pfd_r(nb, -1), pfd_w(nb, -1);
+                    Vec<String> cobjs(nb);
+                    Vec<pid_t> pids(nb, -1);
+                    Vec<u8> spawned(nb, 0);
+                    String pid_str = std::to_string(getpid());
+                    String tmp_root = Ftl::temp_root();
+                    for (usize k = 0; k < nb && ok; ++k) {
+                        int pfd[2];
+                        if (::pipe(pfd) != 0) { ok = false; break; }
+                        ::fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+                        pfd_r[k] = pfd[0];
+                        pfd_w[k] = pfd[1];
+                        cobjs[k] = tmp_root + "/ftlc-shard-" + pid_str + "-" + std::to_string(shard_idx + k) + ".o";
                     }
-                    ok = spawn_shard(keep, false, child_threads, shard_idx++, popt.child_shards);
+                    if (ok) {
+                        Vec<char*> cenv;
+                        String thr_kv;
+                        char* const* envp = environ;
+                        if (!has_env_threads) {
+                            thr_kv = String("FTLC_THREADS=") + child_threads;
+                            for (char** e = environ; e && *e; ++e) cenv.push_back(*e);
+                            cenv.push_back(thr_kv.data());
+                            cenv.push_back(nullptr);
+                            envp = cenv.data();
+                        }
+                        Ftl::parallel_runs(nb, 1, nb * 2000000ull, [&](usize, usize lo, usize hi) {
+                            for (usize k = lo; k < hi; ++k) {
+                            StringSet keep;
+                            for (const Unit* u : buckets[active_b[k]]) {
+                                keep.insert(u->path);
+                                if (!u->shown.empty()) keep.insert(u->shown);
+                            }
+                            StringSet drop_inputs;
+                            for (usize ii = 0; ii < opt.inputs.size(); ++ii)
+                                if (!keep.contains(String(opt.inputs[ii])) && !keep.contains(canon_inputs[ii]))
+                                    drop_inputs.insert(String(opt.inputs[ii]));
+                            Vec<String> cargs;
+                            cargs.push_back(main_argv[0]);
+                            for (int ai = 1; ai < main_argc; ++ai) {
+                                StringView a = main_argv[ai];
+                                if (a == "-o" && ai + 1 < main_argc) { ++ai; continue; }
+                                if (a.starts_with("-o") && a.size() > 2) continue;
+                                if (a == "-l" && ai + 1 < main_argc) { ++ai; continue; }
+                                if (a.starts_with("-l") && a.size() > 2) continue;
+                                if (a == "-L" && ai + 1 < main_argc) { ++ai; continue; }
+                                if (a.starts_with("-L") && a.size() > 2) continue;
+                                if (a == "--time") continue;
+                                if (a.ends_with(".o") || a.ends_with(".a")) continue;
+                                if (drop_inputs.contains(String(a))) continue;
+                                cargs.push_back(String(a));
+                            }
+                            cargs.push_back("--internal-macho-obj");
+                            cargs.push_back("--internal-rt-pipe=" + std::to_string(pfd_w[k]));
+                            cargs.push_back("-o");
+                            cargs.push_back(cobjs[k]);
+                            Vec<char*> cargv;
+                            cargv.reserve(cargs.size() + 1);
+                            for (String& s : cargs) cargv.push_back(s.data());
+                            cargv.push_back(nullptr);
+                            posix_spawn_file_actions_t fa;
+                            posix_spawn_file_actions_init(&fa);
+                            for (const auto& cs : popt.child_shards)
+                                if (cs.pipe_fd >= 0) posix_spawn_file_actions_addclose(&fa, cs.pipe_fd);
+                            for (usize j = 0; j < nb; ++j)
+                                if (j != k) posix_spawn_file_actions_addclose(&fa, pfd_w[j]);
+                            pid_t pid = -1;
+                            int rc = posix_spawnp(&pid, main_argv[0], &fa, nullptr, cargv.data(), envp);
+                            posix_spawn_file_actions_destroy(&fa);
+                            if (rc == 0 && pid > 0) {
+                                pids[k] = pid;
+                                spawned[k] = 1;
+                            }
+                            }
+                        });
+                        for (usize k = 0; k < nb; ++k) {
+                            if (pfd_w[k] >= 0) ::close(pfd_w[k]);
+                            if (spawned[k]) {
+                                popt.child_shards.push_back({pids[k], pfd_r[k], cobjs[k], true});
+                            } else {
+                                if (pfd_r[k] >= 0) ::close(pfd_r[k]);
+                                ok = false;
+                            }
+                        }
+                        shard_idx += nb;
+                    } else {
+                        for (usize k = 0; k < nb; ++k) {
+                            if (pfd_r[k] >= 0) ::close(pfd_r[k]);
+                            if (pfd_w[k] >= 0) ::close(pfd_w[k]);
+                        }
+                    }
                 }
             } else if (ok) {
                 for (const Unit& u : units)

@@ -827,7 +827,7 @@ Func* Parser::make_method(Type* cls, u32 name, Type* fty, Vec<Var*>& params, boo
     full.assign(mp.text);
     if (name == S_dtor) full += '~', full += interner().name(cls->sd->name);
     else full += interner().name(name);
-    f->name = interner().intern(full);
+    f->name = interner().in_base(cls->sd->name) ? interner().intern(full) : interner().intern_user(full);
     f->ty = fty;
     f->loc = peek().loc();
     f->runtime = in_runtime();
@@ -4107,10 +4107,48 @@ Parser::LazySkip Parser::lazy_member_scan(usize k, u32 cls) {
         }
         ++k;
         if (toks_[k].kind == Tok::Ident && toks_[k].sym == S_requires) {
-            if (toks_[++k].kind != Tok::LParen) return none;
-            k = closer(k);
-            if (toks_[k++].kind == Tok::Eof) return none;
+            ++k;
+            if (toks_[k].kind == Tok::Ident && toks_[k].sym == S_requires) {
+                ++k;
+                if (toks_[k].kind == Tok::LParen) {
+                    k = closer(k);
+                    if (toks_[k++].kind == Tok::Eof) return none;
+                }
+                if (toks_[k].kind != Tok::LBrace) return none;
+                k = closer(k);
+                if (toks_[k++].kind == Tok::Eof) return none;
+            } else if (toks_[k].kind == Tok::LParen) {
+                k = closer(k);
+                if (toks_[k++].kind == Tok::Eof) return none;
+            } else return none;
         }
+    }
+    static const u32 sym_swap = interner().intern("swap");
+    if (!tmpl && toks_[k].kind == Tok::Ident && toks_[k].sym == S_friend
+        && toks_[k + 1].kind == Tok::KwVoid && toks_[k + 2].kind == Tok::Ident && toks_[k + 2].sym == sym_swap
+        && toks_[k + 3].kind == Tok::LParen) {
+        k += 3;
+        int depth = 0;
+        for (; toks_[k].kind != Tok::Eof; ++k) {
+            Tok t = toks_[k].kind;
+            if (t == Tok::LParen || t == Tok::LBrack) ++depth;
+            else if (t == Tok::RParen || t == Tok::RBrack) --depth;
+            else if (depth == 0 && (t == Tok::Assign || t == Tok::Colon)) return none;
+            else if (depth == 0 && (t == Tok::Semi || t == Tok::LazyBody)) break;
+            else if (depth == 0 && t == Tok::LBrace) {
+                usize cl = closer(k);
+                if (toks_[cl].kind == Tok::Eof) return none;
+                if (toks_[cl + 1].kind == Tok::LBrace || toks_[cl + 1].kind == Tok::LazyBody
+                    || toks_[cl + 1].kind == Tok::AmpAmp || toks_[cl + 1].kind == Tok::PipePipe) {
+                    k = cl;
+                    continue;
+                }
+                k = cl;
+                break;
+            }
+        }
+        if (toks_[k].kind == Tok::Eof) return none;
+        return {sym_swap, false, k + 1};
     }
     usize from = k;
     u32 op_sym = 0;
@@ -4123,9 +4161,42 @@ Parser::LazySkip Parser::lazy_member_scan(usize k, u32 cls) {
             && (s == S_friend || s == S_virtual || s == S_explicit || s == S_requires || s == S_consteval))
             return none;
         if (t == Tok::Ident && toks_[k].sym == S_operator) {
+            static const u32 sym_cmp3 = interner().intern("operator<=>");
+            static const u32 sym_eq = interner().intern("operator==");
+            static const u32 sym_ne = interner().intern("operator!=");
+            static const u32 sym_lt = interner().intern("operator<");
+            static const u32 sym_gt = interner().intern("operator>");
+            static const u32 sym_le = interner().intern("operator<=");
+            static const u32 sym_ge = interner().intern("operator>=");
+            static const u32 sym_tassign = interner().intern("__ftl_tmpl_assign");
+            static const u32 sym_sub = interner().intern("operator[]");
+            static const u32 sym_arrow = interner().intern("operator->");
+            static const u32 sym_deref = interner().intern("operator*");
             Tok o = toks_[k + 1].kind;
             if (o == Tok::Le && toks_[k + 2].kind == Tok::Gt && toks_[k + 3].kind == Tok::LParen) {
-                op_sym = interner().intern("operator<=>"); k += 3; break;
+                op_sym = sym_cmp3; k += 3; break;
+            }
+            if (o == Tok::LBrack && toks_[k + 2].kind == Tok::RBrack && toks_[k + 3].kind == Tok::LParen) {
+                op_sym = sym_sub; k += 3; break;
+            }
+            if (o == Tok::Arrow && toks_[k + 2].kind == Tok::LParen) {
+                op_sym = sym_arrow; k += 2; break;
+            }
+            if (o == Tok::Star && toks_[k + 2].kind == Tok::LParen) {
+                op_sym = sym_deref; k += 2; break;
+            }
+            if (o == Tok::Lt && toks_[k + 2].kind == Tok::LParen) {
+                op_sym = sym_lt; k += 2; break;
+            }
+            if (tmpl && toks_[k + 2].kind == Tok::LParen) {
+                if (o == Tok::EqEq) op_sym = sym_eq;
+                else if (o == Tok::Ne) op_sym = sym_ne;
+                else if (o == Tok::Lt) op_sym = sym_lt;
+                else if (o == Tok::Gt) op_sym = sym_gt;
+                else if (o == Tok::Le) op_sym = sym_le;
+                else if (o == Tok::Ge) op_sym = sym_ge;
+                else if (o == Tok::Assign) op_sym = sym_tassign;
+                if (op_sym) { k += 2; break; }
             }
             return none;
         }
