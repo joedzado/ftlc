@@ -3601,6 +3601,26 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (cn.starts_with("__ftl_cxx_")) has_cxx_undefs = true;
             eager_undefs.insert(cn);
         }
+        // Defer weak definitions in this shard when a child shard or native .o provides a strong symbol.
+        if (!parse_setup.shard_defined_syms.empty() || (native_objs && !native_objs->defined.empty())) {
+            for (Func* f : prog.funcs) {
+                if (!f->body || !(f->attrs & Ftl::FnAttr::Weak) || (f->attrs & Ftl::FnAttr::Internal)) continue;
+                String sym;
+                if (!f->runtime && cxx && !f->c_linkage && !f->extern_c && (f->cls || f->ns)
+                    && !f->dispatcher && !f->fp_thunk) {
+                    sym = IR::cxx_mangle_func(f);
+                } else {
+                    StringView n = interner().name(f->name);
+                    if (f->extern_c)
+                        if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                    sym = String(n);
+                }
+                if (parse_setup.shard_defined_syms.contains(sym)
+                    || (native_objs && native_objs->defined.contains("_" + sym))) {
+                    f->body = nullptr;
+                }
+            }
+        }
         if (!eager_undefs.empty()) {
             bool has_rt_objs = has_deferred_shards || !opt.native_obj_inputs.empty();
             for (Func* f : prog.funcs) {
@@ -3672,7 +3692,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         };
         bool by_name = opt.reactor && any_of(prog.funcs, [&](const Func* f) { return f->body && exported(f); });
         for (Func* f : prog.funcs)
-            if (f->body && !f->runtime && !f->dispatcher
+            if (f->body && !f->runtime && !f->dispatcher && f->constexpr_kind != 3
                 && (!f->implicit || opt.emit_macho_obj)
                 && (!by_name || exported(f)))
                 add_root(f);
@@ -3899,6 +3919,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     if (i->op == IR::Op::Call && i->callee && i->callee->undefined && i->callee->is_runtime
                         && sent_f.insert(i->callee->name).second)
                         msg += 'F', msg += i->callee->name, msg += '\n';
+        for (const auto& [_, dt] : mod.darwin_export_thunks)
+            if (dt.attach && dt.attach->undefined && dt.attach->is_runtime
+                && sent_f.insert(dt.attach->name).second)
+                msg += 'F', msg += dt.attach->name, msg += '\n';
         write_whole(opt.output + ".syms", msg);
         char ready = '1';
         [[maybe_unused]] isize _w = ::write(opt.rt_pipe_fd, &ready, 1);
@@ -5114,10 +5138,6 @@ int compile_main(Options& opt) {
         const bool do_c_shard = n_c > 0 && n_cxx > 0;
         usize cxx_shards = 1;
         if (n_cxx >= 12 && opt.opt_level > 0 && !std::getenv("FTLC_NO_CXX_SHARD")) {
-            u64 total_cxx_bytes = 0;
-            for (const Unit& u : units)
-                if (u.cxx) total_cxx_bytes += u.src.size();
-            if (total_cxx_bytes >= 128 * 1024) cxx_shards = 2;
             if (const char* env_s = std::getenv("FTLC_CXX_SHARDS")) {
                 int v = std::atoi(env_s);
                 if (v >= 1 && v <= 4) cxx_shards = usize(v);
