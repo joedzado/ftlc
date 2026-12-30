@@ -17,7 +17,7 @@
 
 namespace Ftl::BuildCache {
 
-constexpr StringView manifest_magic = "FTLC-M1\n", result_magic = "FTLC-R1\n";
+constexpr StringView manifest_magic = "FTLC-M1\n", result_magic = "FTLC-R1\n", hdr_image_magic = "FTLC-H1\n";
 constexpr usize max_candidates = 8;
 
 struct Config {
@@ -333,7 +333,7 @@ inline u64 pack_cap(const Config& c) { return c.max_bytes / 8; }
 
 template <class F>
 void for_each_entry(const Config& c, F fn) {
-    for (char kind : {'m', 'r', 'p'}) {
+    for (char kind : {'m', 'r', 'p', 'h'}) {
         String top = c.dir + "/" + kind;
         DIR* d = opendir(top.c_str());
         if (!d) continue;
@@ -416,6 +416,39 @@ inline void store(const Config& c, const Hash128& m, Vec<Track::Entry> deps, con
     if ((rk.lo & 31) == 0 || size > c.max_bytes / 256 || c.max_bytes < (u64{1} << 20)) evict(c);
 }
 
+inline Hash128 header_image_key(const Config& c, u64 layout_h, bool cxx, bool cxx26, bool strict_std,
+                                StringView predefs, u64 isa, u8 contracts,
+                                const Vec<String>& transitive_canon, const Vec<Hash128>& transitive_hashes) {
+    Hasher h;
+    h.field(hdr_image_magic).field(build_id(c)).add_u64(layout_h);
+    h.add_u64((u64(cxx) << 0) | (u64(cxx26) << 1) | (u64(strict_std) << 2) | (u64(contracts) << 8));
+    h.add_u64(isa).field(predefs);
+    h.add_u64(transitive_canon.size());
+    for (usize i = 0; i < transitive_canon.size(); ++i) {
+        h.field(transitive_canon[i]);
+        h.add_u64(transitive_hashes[i].lo).add_u64(transitive_hashes[i].hi);
+    }
+    return h.finish();
+}
+
+inline bool unseal_header_image(StringView data, StringView& body) {
+    return unseal(data, hdr_image_magic, body);
+}
+
+inline bool store_header_image(const Config& c, const Hash128& key, StringView payload, String& out_path) {
+    if (c.dir.empty()) return false;
+    mark(c);
+    out_path = entry_path(c, 'h', key);
+    String out;
+    out.reserve(hdr_image_magic.size() + payload.size() + 16);
+    out.append(hdr_image_magic);
+    out.append(payload);
+    seal(out);
+    if (!put_atomic(out_path, out)) return false;
+    if ((key.lo & 15) == 0 || out.size() > c.max_bytes / 256 || c.max_bytes < (u64{1} << 20)) evict(c);
+    return true;
+}
+
 constexpr u64 stats_fold_bytes = 64 << 10;
 
 inline bool record_lock(int fd, short type, bool wait) {
@@ -492,7 +525,7 @@ inline int stats_or_clear_command(const Config& c, StringView what, StringView u
                          c.dir.c_str());
             return 1;
         }
-        for (const char* sub : {"m", "r", "p", "id", "run"})
+        for (const char* sub : {"m", "r", "p", "h", "id", "run"})
             remove_tree(c.dir + "/" + sub), rmdir((c.dir + "/" + sub).c_str());
         unlink((c.dir + "/stats").c_str());
         unlink((c.dir + "/stats-total").c_str());
