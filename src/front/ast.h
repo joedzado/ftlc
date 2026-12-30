@@ -530,7 +530,7 @@ struct AstArena {
     Vec<Pair<void*, usize>> chunks;
     void* refill(usize size, usize align);
 };
-inline thread_local AstArena ast_arena;
+inline AstArena ast_arena;
 inline void* ast_alloc(usize size, usize align) {
     usize p = (ast_arena.cur + align - 1) & ~(align - 1);
     if (p + size > ast_arena.end) return ast_arena.refill(size, align);
