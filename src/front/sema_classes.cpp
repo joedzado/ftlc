@@ -5806,6 +5806,50 @@ Expr* Parser::construct_impl(Type* cls, Expr* obj, Vec<Expr*>& args, SrcLoc loc,
             assign(member(o, member_off(cls, HookId::sv_size), ulong_type), cast(n, ulong_type))
         );
     }
+    if (cxx() && !soft_depth && !decltype_depth_ && cls->sd->tmpl && cls->sd->complete) {
+        u8 vk = cls->sd->tmpl->vocab_kind;
+        if (vk == 1 && cls->sd->fields.size() == 3 && cls->sd->fields[0].offset == 0
+            && cls->sd->fields[0].ty == bool_type && cls->sd->fields[2].in_union
+            && trivial_copy_type(cls->sd->fields[2].ty) && trivially_destructible(cls->sd->fields[2].ty)) {
+            if (args.empty()) {
+                return assign(member(obj, 0, bool_type), int_lit(0, bool_type, loc));
+            }
+            const Field& fv = cls->sd->fields[2];
+            if (args.size() == 1 && args[0] && args[0]->ty && !obj_vol(args[0])
+                && same_type(Types::unqual(unref(args[0]->ty)), Types::unqual(fv.ty))) {
+                Expr* o = obj;
+                Expr* pre = nullptr;
+                if (!(obj->is_lvalue() && is_pure(obj))) {
+                    Var* p = new_temp(ptr(cls), loc);
+                    pre = assign(var_ref(p, loc), addr_of(obj));
+                    o = deref(var_ref(p, loc), loc);
+                }
+                Expr* s1 = assign(member(o, 0, bool_type), int_lit(1, bool_type, loc));
+                Expr* s2 = assign(member(o, fv.offset, fv.ty), args[0]);
+                return pre ? comma(comma(pre, s1), s2) : comma(s1, s2);
+            }
+        } else if (vk == 2 && cls->sd->fields.size() == 2 && cls->sd->pod_layout
+                   && args.size() == 2 && args[0] && args[1] && args[0]->ty && args[1]->ty
+                   && !obj_vol(args[0]) && !obj_vol(args[1])) {
+            const Field& f0 = cls->sd->fields[0];
+            const Field& f1 = cls->sd->fields[1];
+            if (trivial_copy_type(f0.ty) && trivial_copy_type(f1.ty)
+                && trivially_destructible(f0.ty) && trivially_destructible(f1.ty)
+                && same_type(Types::unqual(unref(args[0]->ty)), Types::unqual(f0.ty))
+                && same_type(Types::unqual(unref(args[1]->ty)), Types::unqual(f1.ty))) {
+                Expr* o = obj;
+                Expr* pre = nullptr;
+                if (!(obj->is_lvalue() && is_pure(obj))) {
+                    Var* p = new_temp(ptr(cls), loc);
+                    pre = assign(var_ref(p, loc), addr_of(obj));
+                    o = deref(var_ref(p, loc), loc);
+                }
+                Expr* s1 = assign(member(o, f0.offset, f0.ty), args[0]);
+                Expr* s2 = assign(member(o, f1.offset, f1.ty), args[1]);
+                return pre ? comma(comma(pre, s1), s2) : comma(s1, s2);
+            }
+        }
+    }
     bool copy = args.size() == 1 && args[0]->ty->is_struct()
         && (args[0]->ty->sd == cls->sd || is_base_of(cls, args[0]->ty, nullptr));
     if (copy && cxx() && !in_runtime() && obj_vol(args[0]) && !is_i128(cls) && !is_sf(cls)
