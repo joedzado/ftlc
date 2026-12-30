@@ -6286,11 +6286,30 @@ void Parser::flush_lazy(StructDef* owner) {
 
 int Parser::lazy_mark(TemplateDef* td) {
     if (td->lazy_marked < 0) {
-        usize k = td->pos + 2;
-        while (toks_[k].kind != Tok::LBrace && toks_[k].kind != Tok::Semi && toks_[k].kind != Tok::Eof) ++k;
-        bool named = toks_[k].kind == Tok::LBrace && toks_[k + 1].kind == Tok::KwUsing && toks_[k + 2].kind == Tok::Ident;
-        StringView n = named ? interner().name(toks_[k + 2].sym) : StringView{};
-        td->lazy_marked = n == "__ftl_lazy_members" ? 1 : n == "__ftl_lazy_class" ? 2 : 0;
+        usize k = td->body_pos ? td->body_pos : td->pos + 2;
+        while (k < toks_.size() && toks_[k].kind != Tok::LBrace && toks_[k].kind != Tok::Semi && toks_[k].kind != Tok::Eof) ++k;
+        if (k < toks_.size() && toks_[k].kind == Tok::LBrace) {
+            ++k;
+            while (k < toks_.size()) {
+                if (toks_[k].kind == Tok::Ident && interner().name(toks_[k].sym) == "static_assert") {
+                    ++k;
+                    if (k < toks_.size() && toks_[k].kind == Tok::LParen) k = skip_group(toks_, k);
+                    if (k < toks_.size() && toks_[k].kind == Tok::Semi) { ++k; continue; }
+                }
+                if (toks_[k].kind == Tok::Ident
+                    && (toks_[k].sym == S_public || toks_[k].sym == S_private || toks_[k].sym == S_protected)
+                    && k + 1 < toks_.size() && toks_[k + 1].kind == Tok::Colon) {
+                    k += 2;
+                    continue;
+                }
+                break;
+            }
+            bool named = k + 1 < toks_.size() && toks_[k].kind == Tok::KwUsing && toks_[k + 1].kind == Tok::Ident;
+            StringView n = named ? interner().name(toks_[k + 1].sym) : StringView{};
+            td->lazy_marked = n == "__ftl_lazy_members" ? 1 : n == "__ftl_lazy_class" ? 2 : 0;
+        } else {
+            td->lazy_marked = 0;
+        }
     }
     return td->lazy_marked;
 }
