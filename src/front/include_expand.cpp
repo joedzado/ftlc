@@ -1469,4 +1469,248 @@ struct IncludePlan : Ftl::ProgramFiles {
     }
 };
 
+struct LeadingInclude {
+    String name, path, canon;
+    bool angle = false;
+    bool builtin = false;
+    usize line = 0;
+};
+
+struct SharedPrefixInfo {
+    Vec<LeadingInclude> leading;
+    Vec<String> transitive_canon;
+    Vec<String> transitive_paths;
+    Vec<Ftl::Hash128> transitive_hashes;
+    bool eligible = false;
+};
+
+struct HeaderPrefixClassifier {
+    static bool has_pragma_once(StringView src) {
+        bool in_comment = false;
+        int depth = 0;
+        for (usize pos = 0; pos < src.size();) {
+            usize e = src.find('\n', pos);
+            if (e == StringView::npos) e = src.size();
+            StringView ln = src.substr(pos, e - pos);
+            pos = e + 1;
+            StringView dir = in_comment ? StringView{} : IncludeText::directive_of(ln);
+            for (usize k = 0; k + 1 < ln.size();) {
+                if (!in_comment) {
+                    k = ln.find('/', k);
+                    if (k == StringView::npos || k + 1 >= ln.size()) break;
+                    if (ln[k + 1] == '/') break;
+                    if (ln[k + 1] == '*') in_comment = true, k += 2;
+                    else ++k;
+                } else {
+                    usize c = ln.find('/', k + 1);
+                    while (c != StringView::npos && ln[c - 1] != '*') c = ln.find('/', c + 1);
+                    if (c == StringView::npos) break;
+                    in_comment = false, k = c + 1;
+                }
+            }
+            if (dir.empty()) continue;
+            if (dir.starts_with("if")) ++depth;
+            else if (dir.starts_with("endif") && depth > 0) --depth;
+            else if (depth == 0 && dir.starts_with("pragma") && IncludeText::word(dir, 6) == "once") return true;
+        }
+        return false;
+    }
+
+    static bool has_counter_macro(StringView src) {
+        for (usize p = 0; (p = src.find("__COUNTER__", p)) != StringView::npos; p += 11) {
+            bool left_ok = p == 0 || !is_ident_char(src[p - 1]);
+            bool right_ok = p + 11 >= src.size() || !is_ident_char(src[p + 11]);
+            if (left_ok && right_ok) return true;
+        }
+        return false;
+    }
+
+    static bool is_guarded(StringView src) {
+        if (has_pragma_once(src)) return true;
+        if (!IncludeText::guard_of(src, nullptr, nullptr).empty()) return true;
+        usize a = 0, b = 0;
+        StringView g = IncludeText::guard_of(src, &a, &b, true);
+        return !g.empty() && IncludeText::only_closing(src.substr(0, a)) && IncludeText::only_closing(src.substr(b));
+    }
+
+    static String dir_of(const String& path) {
+        usize s = path.rfind('/');
+        return s == StringView::npos ? String() : path.substr(0, s + 1);
+    }
+
+    static void extract_leading(StringView src, IncludeFiles& files, const String& tu_dir, bool cxx,
+                                Vec<LeadingInclude>& out, usize& end_line) {
+        out.clear();
+        end_line = 0;
+        bool in_comment = false;
+        usize line = 0;
+        for (usize pos = 0; pos < src.size(); ++line) {
+            usize e = src.find('\n', pos);
+            if (e == StringView::npos) e = src.size();
+            StringView ln = src.substr(pos, e - pos);
+            pos = e + 1;
+            bool started_in = in_comment;
+            StringView dir = in_comment ? StringView{} : IncludeText::directive_of(ln);
+            usize after_comment = 0;
+            for (usize k = 0; k + 1 < ln.size();) {
+                if (!in_comment) {
+                    k = ln.find('/', k);
+                    if (k == StringView::npos || k + 1 >= ln.size()) break;
+                    if (ln[k + 1] == '/') break;
+                    if (ln[k + 1] == '*') in_comment = true, k += 2;
+                    else ++k;
+                } else {
+                    usize c = ln.find('/', k + 1);
+                    while (c != StringView::npos && ln[c - 1] != '*') c = ln.find('/', c + 1);
+                    if (c == StringView::npos) break;
+                    if (started_in) after_comment = c + 1;
+                    in_comment = false, k = c + 1;
+                }
+            }
+            if (started_in) {
+                if (in_comment) continue;
+                ln = ln.substr(after_comment);
+                dir = IncludeText::directive_of(ln);
+            }
+            if (dir.empty()) {
+                StringView t = ln;
+                while (!t.empty() && (t[0] == ' ' || t[0] == '\t' || t[0] == '\r')) t.remove_prefix(1);
+                if (t.empty() || t.starts_with("//") || t.starts_with("/*")) continue;
+                break;
+            }
+            if (IncludeText::null_directive(ln)) continue;
+            if (ln.ends_with('\\') || ln.ends_with("\\\r")) break;
+            if (dir.starts_with("include_next")) break;
+            if (!dir.starts_with("include")) break;
+            usize kw = 7;
+            if (kw < dir.size() && is_ident_char(dir[kw])) break;
+            usize q = kw;
+            while (q < dir.size() && (dir[q] == ' ' || dir[q] == '\t')) ++q;
+            if (q >= dir.size() || (dir[q] != '"' && dir[q] != '<')) break;
+            bool angle = dir[q] == '<';
+            usize c = dir.find(angle ? '>' : '"', q + 1);
+            if (c == StringView::npos) break;
+            StringView name = dir.substr(q + 1, c - q - 1);
+            if (name.empty()) break;
+            String found = files.resolve_include(name, angle, tu_dir);
+            if (found.empty()) {
+                if (Ftl::builtin_header(name, cxx, angle)) {
+                    out.push_back({String(name), {}, {}, angle, true, line});
+                    end_line = line + 1;
+                    continue;
+                }
+                break;
+            }
+            String canon = files.canonical(found);
+            out.push_back({String(name), std::move(found), std::move(canon), angle, false, line});
+            end_line = line + 1;
+        }
+    }
+
+    static bool validate_closure(const Vec<LeadingInclude>& leading, IncludeFiles& files, bool cxx, SharedPrefixInfo& out) {
+        out = {};
+        out.leading = leading;
+        bool has_project_hdr = false;
+        Vec<String> queue;
+        StringSet seen;
+        for (const LeadingInclude& inc : leading) {
+            if (inc.builtin) continue;
+            has_project_hdr = true;
+            if (seen.insert(inc.canon).second) queue.push_back(inc.path);
+        }
+        if (!has_project_hdr) return false;
+        for (usize qi = 0; qi < queue.size(); ++qi) {
+            const String path = queue[qi];
+            String canon = files.canonical(path);
+            String owned;
+            StringView text = read_included(path.c_str(), owned);
+            if (!is_guarded(text)) return false;
+            if (has_counter_macro(text)) return false;
+            out.transitive_canon.push_back(canon);
+            out.transitive_paths.push_back(path);
+            out.transitive_hashes.push_back(Ftl::hash128(text));
+            const String hdir = dir_of(path);
+            bool in_comment = false;
+            for (usize pos = 0; pos < text.size();) {
+                usize e = text.find('\n', pos);
+                if (e == StringView::npos) e = text.size();
+                StringView ln = text.substr(pos, e - pos);
+                pos = e + 1;
+                StringView dir = in_comment ? StringView{} : IncludeText::directive_of(ln);
+                for (usize k = 0; k + 1 < ln.size();) {
+                    if (!in_comment) {
+                        k = ln.find('/', k);
+                        if (k == StringView::npos || k + 1 >= ln.size()) break;
+                        if (ln[k + 1] == '/') break;
+                        if (ln[k + 1] == '*') in_comment = true, k += 2;
+                        else ++k;
+                    } else {
+                        usize c = ln.find('/', k + 1);
+                        while (c != StringView::npos && ln[c - 1] != '*') c = ln.find('/', c + 1);
+                        if (c == StringView::npos) break;
+                        in_comment = false, k = c + 1;
+                    }
+                }
+                if (dir.empty()) continue;
+                if (dir.starts_with("include_next")) return false;
+                if (!dir.starts_with("include")) continue;
+                usize kw = 7;
+                if (kw < dir.size() && is_ident_char(dir[kw])) continue;
+                usize q = kw;
+                while (q < dir.size() && (dir[q] == ' ' || dir[q] == '\t')) ++q;
+                if (q >= dir.size() || (dir[q] != '"' && dir[q] != '<')) return false;
+                bool angle = dir[q] == '<';
+                usize c = dir.find(angle ? '>' : '"', q + 1);
+                if (c == StringView::npos) return false;
+                StringView name = dir.substr(q + 1, c - q - 1);
+                String found = files.resolve_include(name, angle, hdir);
+                if (found.empty()) {
+                    if (Ftl::builtin_header(name, cxx, angle)) continue;
+                    return false;
+                }
+                String fcanon = files.canonical(found);
+                if (seen.insert(fcanon).second) queue.push_back(std::move(found));
+            }
+        }
+        out.eligible = !out.transitive_canon.empty();
+        return out.eligible;
+    }
+
+    static String prefix_signature(const Vec<LeadingInclude>& v) {
+        String s;
+        for (const LeadingInclude& e : v) {
+            s += e.builtin ? "B:" : "F:";
+            s += e.builtin ? e.name : e.canon;
+            s += '\n';
+        }
+        return s;
+    }
+
+    static SharedPrefixInfo classify_units(const Vec<Pair<String, StringView>>& unit_sources, IncludeFiles& files, bool cxx) {
+        UnorderedMap<String, Pair<usize, Vec<LeadingInclude>>> counts;
+        for (const auto& [path, src] : unit_sources) {
+            Vec<LeadingInclude> lead;
+            usize end_line = 0;
+            extract_leading(src, files, dir_of(path), cxx, lead, end_line);
+            bool has_proj = any_of(lead, [](const LeadingInclude& e) { return !e.builtin; });
+            if (!has_proj) continue;
+            String sig = prefix_signature(lead);
+            auto [it, fresh] = counts.try_emplace(std::move(sig), Pair<usize, Vec<LeadingInclude>>{0, {}});
+            it->second.first++;
+            if (fresh) it->second.second = std::move(lead);
+        }
+        const Vec<LeadingInclude>* best = nullptr;
+        usize best_count = 0;
+        for (const auto& [sig, kv] : counts) {
+            if (kv.first > best_count || (kv.first == best_count && best && kv.second.size() > best->size())) {
+                best_count = kv.first;
+                best = &kv.second;
+            }
+        }
+        SharedPrefixInfo info;
+        if (best && best_count >= 2) validate_closure(*best, files, cxx, info);
+        return info;
+    }
+};
+
 }
