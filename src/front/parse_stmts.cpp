@@ -1244,7 +1244,8 @@ Expr* Parser::flush_temps_slow(usize mark) {
     }
     UnorderedSet<const Var*> local_set;
     bool have_local_set = false;
-    Vec<Pair<bool, Expr*>> made(n_temps);
+    SmallVec<Pair<bool, Expr*>, 32> made;
+    made.resize(n_temps);
     auto exc_temp = [&](usize i) {
         auto& [built, d] = made[i - mark];
         if (!built) {
@@ -1259,7 +1260,7 @@ Expr* Parser::flush_temps_slow(usize mark) {
         }
         return d;
     };
-    Vec<Pair<bool, Expr*>> suffix_mark;
+    SmallVec<Pair<bool, Expr*>, 33> suffix_mark;
     if (n_temps > 0) {
         suffix_mark.resize(n_temps + 1);
         suffix_mark[0] = {true, nullptr};
@@ -1311,6 +1312,22 @@ Expr* Parser::flush_temps_slow(usize mark) {
             active_il.push_back({ti, ai, x.calls_from, x.calls_to, x.arr, x.k, nullptr});
         }
     }
+    Vec<SmallVec<u32, 4>> il_by_end;
+    SmallVec<u32, 8> il_unbounded;
+    bool use_il_buckets = active_il.size() > 8 && n_temps > 0;
+    if (use_il_buckets) {
+        il_by_end.resize(n_temps + 1);
+        for (u32 pi = 0; pi < u32(active_il.size()); ++pi) {
+            const PreIl& p = active_il[pi];
+            if (p.ai == SIZE_MAX) {
+                il_unbounded.push_back(pi);
+            } else {
+                usize lo = p.ti + 1 > mark ? p.ti + 1 - mark : 0;
+                usize hi = min(p.ai, temps_.size()) - mark;
+                for (usize r = lo; r <= hi; ++r) il_by_end[r].push_back(pi);
+            }
+        }
+    }
     for (usize k = first; k < exc_calls_.size(); ++k) {
         ExcCall r = exc_calls_[k];
         if (r.fn == fn_) {
@@ -1325,14 +1342,36 @@ Expr* Parser::flush_temps_slow(usize mark) {
                 }
                 Expr* after = nullptr;
                 for (usize i = split; i-- > mark;) after = comma(after, exc_temp(i));
-                for (PreIl& p : active_il) {
-                    bool is_after = p.ai != SIZE_MAX ? p.ai >= end : true;
-                    if (p.ti < end && is_after && (k < p.calls_from || k >= p.calls_to)) {
+                auto apply_il = [&](PreIl& p) {
+                    if (k < p.calls_from || k >= p.calls_to) {
                         if (!p.destroy)
                             p.destroy = destroy_any(
                                 index(var_ref(p.arr, p.arr->loc), int_lit(p.idx_k, long_type), p.arr->loc)
                             );
                         d = comma(d, p.destroy);
+                    }
+                };
+                if (use_il_buckets) {
+                    if (end >= mark) {
+                        const auto& b = il_by_end[end - mark];
+                        if (il_unbounded.empty()) {
+                            for (u32 pi : b) apply_il(active_il[pi]);
+                        } else {
+                            usize bi = 0, ui = 0;
+                            while (bi < b.size() || ui < il_unbounded.size()) {
+                                if (ui == il_unbounded.size() || (bi < b.size() && b[bi] < il_unbounded[ui])) {
+                                    apply_il(active_il[b[bi++]]);
+                                } else {
+                                    PreIl& p = active_il[il_unbounded[ui++]];
+                                    if (p.ti < end) apply_il(p);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (PreIl& p : active_il) {
+                        bool is_after = p.ai != SIZE_MAX ? p.ai >= end : true;
+                        if (p.ti < end && is_after) apply_il(p);
                     }
                 }
                 if (d) r.call->b = comma(d, r.call->b);

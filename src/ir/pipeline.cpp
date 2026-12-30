@@ -177,7 +177,7 @@ void cleanup_function(const Module& m, Function& f) {
     simplify_cfg(f);
     promote_allocas(f);
     if (m.optimize_size) {
-        simplify_rounds(f, 2, true);
+        simplify_rounds(f, 1, true);
         return;
     }
     bool small = f.blocks.size() <= 128;
@@ -297,11 +297,12 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
                 canonicalize_constants(f);
                 if (copies) fold_unwritten_loads(m, f);
                 eliminate_dead_code(f);
-                promote_allocas(f);
             }
             if (sroa(f)) {
                 eliminate_dead_code(f);
                 thread_constant_branches(f);
+            } else if (copies || mc) {
+                promote_allocas(f);
             }
             if (sanitize.checks && fold_ranged_checks(f)) [[unlikely]] clean();
             simplify_rounds(f, 1, false);

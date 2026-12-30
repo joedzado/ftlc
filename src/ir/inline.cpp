@@ -2860,7 +2860,8 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             any = true;
         }
     }
-    for_each_function(m, later, [&](Function& f) { cleanup_function(m, f); });
+    if (!m.optimize_size)
+        for_each_function(m, later, [&](Function& f) { cleanup_function(m, f); });
     auto rescan = [&](usize k) {
         callees[k].clear();
         list_uses(*m.funcs[k]);

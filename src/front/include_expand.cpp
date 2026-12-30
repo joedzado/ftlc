@@ -384,6 +384,28 @@ struct IncludeText {
             if (!g.empty() && d > 0 && !in_comment && (!branch || defined) && (!close_line || branch)) {
                 const char* base = src.data();
                 usize sz = src.size(), p = pos;
+#if defined(__aarch64__) || defined(__x86_64__)
+                using u8x16 = u8 __attribute__((vector_size(16)));
+                using u64x2 = u64 __attribute__((vector_size(16)));
+                const u8x16 v_hash = {'#','#','#','#','#','#','#','#','#','#','#','#','#','#','#','#'};
+                const u8x16 v_slash = {'/','/','/','/','/','/','/','/','/','/','/','/','/','/','/','/'};
+                while (p + 16 <= sz) {
+                    u8x16 v;
+                    std::memcpy(&v, base + p, 16);
+                    auto m = (v == v_hash) | (v == v_slash);
+                    u64x2 w;
+                    std::memcpy(&w, &m, 16);
+                    if ((w[0] | w[1]) != 0) {
+                        u64 lo = w[0], hi = w[1];
+                        usize off = lo ? usize(__builtin_ctzll(lo) >> 3) : 8 + usize(__builtin_ctzll(hi) >> 3);
+                        p += off;
+                        if (base[p] == '#' || (p + 1 < sz && base[p + 1] == '*')) break;
+                        ++p;
+                        continue;
+                    }
+                    p += 16;
+                }
+#endif
                 while (p < sz) {
                     char ch = base[p];
                     if (ch == '#') break;
