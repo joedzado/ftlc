@@ -266,6 +266,43 @@ struct TemplateDef : TemplateDecl {
     bool view_ok = false;
     TemplateDef() = default;
     explicit TemplateDef(const TemplateDecl& d) : TemplateDecl(d) {}
+    struct TraitBlueprint {
+        struct TArgExpr;
+        struct ExprNode {
+            enum Kind : u8 { IntLit, ParamVal, SizeofType, AlignofType, SizeofPack, QualStatic, Unary, Binary };
+            Kind kind = IntLit;
+            Tok op = Tok::Eof;
+            u16 a = 0, b = 0;
+            u32 sym = 0;
+            u32 member_sym = 0;
+            TemplateDef* target_td = nullptr;
+            i64 ival = 0;
+            Vec<TArgExpr> targs;
+        };
+        struct TypeExpr {
+            enum Kind : u8 { TParam, PackExpand, TemplateInst, QualType };
+            Kind kind = TParam;
+            u32 sym = 0;
+            u32 member_sym = 0;
+            TemplateDef* target_td = nullptr;
+            Vec<TArgExpr> targs;
+        };
+        struct TArgExpr {
+            bool is_type = true;
+            TypeExpr ty;
+            u16 val_node = 0;
+        };
+        enum Kind : u8 { None, StaticConstexpr, TypeAlias };
+        Kind kind = None;
+        u32 member_sym = 0;
+        Type* scalar_ty = nullptr;
+        bool is_unsigned = false;
+        SrcLoc loc{};
+        Vec<ExprNode> nodes;
+        u16 root = 0;
+        TypeExpr alias_ty;
+    };
+    TraitBlueprint* blueprint = nullptr;
     LazyStringMap<Type*> class_inst;
     bool program_spec = false;
     mutable u8 may_fail = 0;
@@ -1248,6 +1285,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool builtin_ttp_view(Type* at, TemplateDef** tt, Vec<Type*>& as);
     void class_instance_body(TemplateDef* td, Type* st);
     void instance_body(TemplateDef* td, TemplateDef* ps, Type* st);
+    TemplateDef::TraitBlueprint* get_trait_blueprint(TemplateDef* td, TemplateDef* body_td);
+    bool try_apply_trait_blueprint(TemplateDef* td, TemplateDef* body_td, Type* st);
     void define_nested_class(Type* inst, TemplateDef* def);
     [[gnu::noinline]] bool member_enum_def(TemplateDef* td);
     [[gnu::noinline]] void class_arg_narrowing(Expr* c, i64 x, Type* it);

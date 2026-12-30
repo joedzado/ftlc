@@ -6295,8 +6295,537 @@ int Parser::lazy_mark(TemplateDef* td) {
     return td->lazy_marked;
 }
 
+TemplateDef::TraitBlueprint* Parser::get_trait_blueprint(TemplateDef* td, TemplateDef* body_td) {
+    if (body_td->blueprint) return body_td->blueprint;
+    using BP = TemplateDef::TraitBlueprint;
+    auto* bp = arena().make<BP>();
+    body_td->blueprint = bp;
+    usize k = body_td->body_pos ? body_td->body_pos : body_td->pos + 2;
+    if (k >= toks_.size() || toks_[k].kind != Tok::LBrace) return bp;
+    ++k;
+    if (k + 1 < toks_.size() && toks_[k].kind == Tok::Ident && toks_[k].sym == S_public && toks_[k + 1].kind == Tok::Colon)
+        k += 2;
+    auto find_param = [&](u32 sym) -> const TParamDef* {
+        for (const TParamDef& tp : body_td->params)
+            if (tp.sym == sym) return &tp;
+        return nullptr;
+    };
+    auto find_tmpl = [&](u32 sym) -> TemplateDef* {
+        if (sym == td->name) return td;
+        for (u32 n = td->ns;; n = nss_[n].parent) {
+            if (const Entry* e = lookup_in(n, sym)) {
+                if (e->kind == EntryKind::Template) {
+                    auto* cand = static_cast<TemplateDef*>(e->p);
+                    if (cand && cand->is_class && !cand->is_alias) return cand;
+                }
+                return nullptr;
+            }
+            if (!n) break;
+        }
+        return nullptr;
+    };
+    auto prec = [](Tok t) -> int {
+        switch (t) {
+            case Tok::Star: case Tok::Slash: case Tok::Percent: return 6;
+            case Tok::Plus: case Tok::Minus: return 5;
+            case Tok::Shl: case Tok::Shr: return 4;
+            case Tok::Amp: return 3;
+            case Tok::Caret: return 2;
+            case Tok::Pipe: return 1;
+            default: return -99;
+        }
+    };
+    bool ok = true;
+    int pending_gt = 0;
+    int targ_depth = 0;
+    auto consume_gt = [&](usize& p) -> bool {
+        if (pending_gt > 0) { --pending_gt; return true; }
+        if (p < toks_.size() && toks_[p].kind == Tok::Gt) { ++p; return true; }
+        if (p < toks_.size() && toks_[p].kind == Tok::Shr) { ++p; ++pending_gt; return true; }
+        return false;
+    };
+    auto add_node = [&](BP::ExprNode n) -> u16 {
+        u16 id = u16(bp->nodes.size());
+        bp->nodes.push_back(std::move(n));
+        return id;
+    };
+    // Forward declarations via recursive lambdas
+    auto parse_expr_fn = [&](auto&& self_expr, auto&& self_targs, usize& p, int min_p) -> u16 {
+        auto parse_un = [&](auto&& self_un) -> u16 {
+            if (!ok || p >= toks_.size()) { ok = false; return 0; }
+            const Token& t = toks_[p];
+            if (t.kind == Tok::Minus || t.kind == Tok::Plus || t.kind == Tok::Tilde || t.kind == Tok::Bang) {
+                ++p;
+                u16 a = self_un(self_un);
+                BP::ExprNode n;
+                n.kind = BP::ExprNode::Unary;
+                n.op = t.kind;
+                n.a = a;
+                return add_node(std::move(n));
+            }
+            if (t.kind == Tok::LParen) {
+                ++p;
+                u16 inner = self_expr(self_expr, self_targs, p, 1);
+                if (p >= toks_.size() || toks_[p].kind != Tok::RParen) { ok = false; return 0; }
+                ++p;
+                return inner;
+            }
+            if (t.kind == Tok::IntLit || t.kind == Tok::KwTrue || t.kind == Tok::KwFalse) {
+                ++p;
+                BP::ExprNode n;
+                n.kind = BP::ExprNode::IntLit;
+                n.ival = t.kind == Tok::IntLit ? t.ival : (t.kind == Tok::KwTrue ? 1 : 0);
+                return add_node(std::move(n));
+            }
+            if (t.kind == Tok::KwSizeof) {
+                if (p + 4 < toks_.size() && toks_[p + 1].kind == Tok::Ellipsis && toks_[p + 2].kind == Tok::LParen
+                    && toks_[p + 3].kind == Tok::Ident && toks_[p + 4].kind == Tok::RParen) {
+                    const TParamDef* tp = find_param(toks_[p + 3].sym);
+                    if (!tp || !tp->is_pack) { ok = false; return 0; }
+                    BP::ExprNode n;
+                    n.kind = BP::ExprNode::SizeofPack;
+                    n.sym = tp->sym;
+                    p += 5;
+                    return add_node(std::move(n));
+                }
+                if (p + 3 < toks_.size() && toks_[p + 1].kind == Tok::LParen && toks_[p + 2].kind == Tok::Ident
+                    && toks_[p + 3].kind == Tok::RParen) {
+                    const TParamDef* tp = find_param(toks_[p + 2].sym);
+                    if (!tp || !tp->is_type || tp->is_pack) { ok = false; return 0; }
+                    BP::ExprNode n;
+                    n.kind = BP::ExprNode::SizeofType;
+                    n.sym = tp->sym;
+                    p += 4;
+                    return add_node(std::move(n));
+                }
+                ok = false;
+                return 0;
+            }
+            if (t.kind == Tok::Ident && t.sym == S_alignof && p + 3 < toks_.size()
+                && toks_[p + 1].kind == Tok::LParen && toks_[p + 2].kind == Tok::Ident && toks_[p + 3].kind == Tok::RParen) {
+                const TParamDef* tp = find_param(toks_[p + 2].sym);
+                if (!tp || !tp->is_type || tp->is_pack) { ok = false; return 0; }
+                BP::ExprNode n;
+                n.kind = BP::ExprNode::AlignofType;
+                n.sym = tp->sym;
+                p += 4;
+                return add_node(std::move(n));
+            }
+            if (t.kind == Tok::Ident) {
+                if (const TParamDef* tp = find_param(t.sym)) {
+                    if (tp->is_type || tp->is_template || tp->is_pack) { ok = false; return 0; }
+                    ++p;
+                    BP::ExprNode n;
+                    n.kind = BP::ExprNode::ParamVal;
+                    n.sym = tp->sym;
+                    return add_node(std::move(n));
+                }
+                if (TemplateDef* target = find_tmpl(t.sym); target && p + 1 < toks_.size() && toks_[p + 1].kind == Tok::Lt) {
+                    p += 2;
+                    Vec<BP::TArgExpr> targs = self_targs(self_targs, self_expr, p, target);
+                    if (!ok || p + 1 >= toks_.size() || toks_[p].kind != Tok::ColonColon || toks_[p + 1].kind != Tok::Ident) {
+                        ok = false;
+                        return 0;
+                    }
+                    u32 msym = toks_[p + 1].sym;
+                    p += 2;
+                    BP::ExprNode n;
+                    n.kind = BP::ExprNode::QualStatic;
+                    n.target_td = target;
+                    n.member_sym = msym;
+                    n.targs = std::move(targs);
+                    return add_node(std::move(n));
+                }
+            }
+            ok = false;
+            return 0;
+        };
+        u16 lhs = parse_un(parse_un);
+        while (ok && p < toks_.size() && pending_gt == 0) {
+            if (targ_depth > 0 && toks_[p].kind == Tok::Shr) break;
+            int pr = prec(toks_[p].kind);
+            if (pr < min_p) break;
+            Tok op = toks_[p].kind;
+            ++p;
+            u16 rhs = self_expr(self_expr, self_targs, p, pr + 1);
+            BP::ExprNode n;
+            n.kind = BP::ExprNode::Binary;
+            n.op = op;
+            n.a = lhs;
+            n.b = rhs;
+            lhs = add_node(std::move(n));
+        }
+        return lhs;
+    };
+    auto parse_targs_fn = [&](auto&& self_targs, auto&& self_expr, usize& p, TemplateDef* target) -> Vec<BP::TArgExpr> {
+        Vec<BP::TArgExpr> res;
+        ++targ_depth;
+        if (consume_gt(p)) { --targ_depth; return res; }
+        usize pi = 0;
+        while (ok && (p < toks_.size() || pending_gt > 0)) {
+            if (pending_gt > 0) { ok = false; --targ_depth; return res; }
+            bool param_is_type = pi < target->params.size() ? target->params[pi].is_type
+                               : (!target->params.empty() && target->params.back().is_pack ? target->params.back().is_type : true);
+            BP::TArgExpr ae;
+            ae.is_type = param_is_type;
+            if (!param_is_type) {
+                ae.val_node = self_expr(self_expr, self_targs, p, 1);
+            } else {
+                if (toks_[p].kind != Tok::Ident) { ok = false; --targ_depth; return res; }
+                u32 sym = toks_[p].sym;
+                if (const TParamDef* tp = find_param(sym)) {
+                    if (!tp->is_type) { ok = false; --targ_depth; return res; }
+                    ++p;
+                    if (tp->is_pack) {
+                        if (p >= toks_.size() || toks_[p].kind != Tok::Ellipsis) { ok = false; --targ_depth; return res; }
+                        ++p;
+                        ae.ty.kind = BP::TypeExpr::PackExpand;
+                        ae.ty.sym = sym;
+                    } else {
+                        ae.ty.kind = BP::TypeExpr::TParam;
+                        ae.ty.sym = sym;
+                    }
+                } else if (TemplateDef* inner = find_tmpl(sym); inner && p + 1 < toks_.size() && toks_[p + 1].kind == Tok::Lt) {
+                    p += 2;
+                    ae.ty.kind = BP::TypeExpr::TemplateInst;
+                    ae.ty.target_td = inner;
+                    ae.ty.targs = self_targs(self_targs, self_expr, p, inner);
+                } else {
+                    ok = false;
+                    --targ_depth;
+                    return res;
+                }
+            }
+            res.push_back(std::move(ae));
+            ++pi;
+            if (pending_gt == 0 && p < toks_.size() && toks_[p].kind == Tok::Comma) { ++p; continue; }
+            if (consume_gt(p)) { --targ_depth; return res; }
+            ok = false;
+            --targ_depth;
+            return res;
+        }
+        ok = false;
+        --targ_depth;
+        return res;
+    };
+
+    // Case 1: `using <name> = [typename] (<TParam> | <Tmpl><...>::<member>); }`
+    if (k + 4 < toks_.size() && toks_[k].kind == Tok::KwUsing && toks_[k + 1].kind == Tok::Ident
+        && toks_[k + 2].kind == Tok::Assign) {
+        u32 msym = toks_[k + 1].sym;
+        SrcLoc loc = toks_[k].loc();
+        usize p = k + 3;
+        if (p < toks_.size() && toks_[p].kind == Tok::KwTypename) ++p;
+        if (p < toks_.size() && toks_[p].kind == Tok::Ident) {
+            u32 sym = toks_[p].sym;
+            if (const TParamDef* tp = find_param(sym); tp && tp->is_type && !tp->is_pack
+                && p + 2 < toks_.size() && toks_[p + 1].kind == Tok::Semi && toks_[p + 2].kind == Tok::RBrace) {
+                bp->kind = BP::TypeAlias;
+                bp->member_sym = msym;
+                bp->loc = loc;
+                bp->alias_ty.kind = BP::TypeExpr::TParam;
+                bp->alias_ty.sym = sym;
+                return bp;
+            }
+            if (TemplateDef* target = find_tmpl(sym); target && p + 1 < toks_.size() && toks_[p + 1].kind == Tok::Lt) {
+                p += 2;
+                Vec<BP::TArgExpr> targs = parse_targs_fn(parse_targs_fn, parse_expr_fn, p, target);
+                if (ok && pending_gt == 0 && p + 3 < toks_.size() && toks_[p].kind == Tok::ColonColon && toks_[p + 1].kind == Tok::Ident
+                    && toks_[p + 2].kind == Tok::Semi && toks_[p + 3].kind == Tok::RBrace) {
+                    bp->kind = BP::TypeAlias;
+                    bp->member_sym = msym;
+                    bp->loc = loc;
+                    bp->alias_ty.kind = BP::TypeExpr::QualType;
+                    bp->alias_ty.target_td = target;
+                    bp->alias_ty.member_sym = toks_[p + 1].sym;
+                    bp->alias_ty.targs = std::move(targs);
+                    return bp;
+                }
+            }
+        }
+        return bp;
+    }
+
+    // Case 2: `static constexpr <scalar_ty> <name> = <expr>; }`
+    if (k + 6 < toks_.size() && toks_[k].kind == Tok::KwStatic && toks_[k + 1].kind == Tok::KwConstexpr) {
+        usize p = k + 2;
+        if (p + 2 < toks_.size() && toks_[p].kind == Tok::Ident && toks_[p].sym == S_std && toks_[p + 1].kind == Tok::ColonColon)
+            p += 2;
+        Type* sty = nullptr;
+        bool is_u = false;
+        if (toks_[p].kind == Tok::Ident) {
+            u32 s = toks_[p].sym;
+            if (s == S_size_t || s == S_uint64_t) sty = Types::ulong_type, is_u = true;
+            else if (s == S_int64_t || s == S_ptrdiff_t) sty = Types::long_type;
+            else if (s == S_uint32_t) sty = Types::uint_type, is_u = true;
+            else if (s == S_int32_t) sty = Types::int_type;
+            if (sty) ++p;
+        } else if (toks_[p].kind == Tok::KwBool) { sty = Types::bool_type, is_u = true; ++p; }
+        else if (toks_[p].kind == Tok::KwInt) { sty = Types::int_type; ++p; }
+        if (sty && p + 3 < toks_.size() && toks_[p].kind == Tok::Ident && toks_[p + 1].kind == Tok::Assign) {
+            u32 msym = toks_[p].sym;
+            SrcLoc loc = toks_[p].loc();
+            p += 2;
+            u16 root = parse_expr_fn(parse_expr_fn, parse_targs_fn, p, 1);
+            if (ok && pending_gt == 0 && p + 1 < toks_.size() && toks_[p].kind == Tok::Semi && toks_[p + 1].kind == Tok::RBrace) {
+                bp->kind = BP::StaticConstexpr;
+                bp->member_sym = msym;
+                bp->scalar_ty = sty;
+                bp->is_unsigned = is_u;
+                bp->loc = loc;
+                bp->root = root;
+                return bp;
+            }
+        }
+    }
+    return bp;
+}
+
+bool Parser::try_apply_trait_blueprint(TemplateDef* td, TemplateDef* body_td, Type* st) {
+    if (td->owner || !td->members.empty()) return false;
+    using BP = TemplateDef::TraitBlueprint;
+    BP* bp = get_trait_blueprint(td, body_td);
+    if (bp->kind == BP::None) return false;
+    StructDef* sd = st->sd;
+    struct Frame {
+        bool active = false;
+        u32 nttp_sym = 0;
+        i64 nttp_val = 0;
+        u32 head_sym = 0;
+        Type* head_ty = nullptr;
+        u32 tail_sym = 0;
+        const Type* const* tail_ptr = nullptr;
+        usize tail_len = 0;
+    };
+    auto lookup_bind = [&](u32 sym) -> const TArg* {
+        for (const auto& [s, a] : sd->bindings)
+            if (s == sym) return &a;
+        return nullptr;
+    };
+    auto get_pack_slice = [&](u32 sym, const Frame& fr, const Type* const*& ptr, usize& len) -> bool {
+        if (fr.active && sym == fr.tail_sym) {
+            ptr = fr.tail_ptr;
+            len = fr.tail_len;
+            return true;
+        }
+        const TArg* a = lookup_bind(sym);
+        if (!a || !a->ty || !a->ty->pack) return false;
+        ptr = a->ty->params.data();
+        len = a->ty->params.size();
+        return true;
+    };
+    bool ok = true;
+    auto eval_expr = [&](auto&& self_e, auto&& self_t, u16 idx, const Frame& fr) -> u64 {
+        if (!ok) return 0;
+        const BP::ExprNode& n = bp->nodes[idx];
+        switch (n.kind) {
+            case BP::ExprNode::IntLit: return u64(n.ival);
+            case BP::ExprNode::ParamVal: {
+                if (fr.active && n.sym == fr.nttp_sym) return u64(fr.nttp_val);
+                const TArg* a = lookup_bind(n.sym);
+                if (!a || a->ty) { ok = false; return 0; }
+                return u64(a->value);
+            }
+            case BP::ExprNode::SizeofPack: {
+                const Type* const* ptr = nullptr;
+                usize len = 0;
+                if (!get_pack_slice(n.sym, fr, ptr, len)) { ok = false; return 0; }
+                return u64(len);
+            }
+            case BP::ExprNode::SizeofType:
+            case BP::ExprNode::AlignofType: {
+                Type* t = nullptr;
+                if (fr.active && n.sym == fr.head_sym) {
+                    t = fr.head_ty;
+                } else {
+                    const TArg* a = lookup_bind(n.sym);
+                    if (!a || !a->ty || a->ty->pack) { ok = false; return 0; }
+                    t = a->ty;
+                }
+                if (!t) { ok = false; return 0; }
+                if (t->is_struct() && t->sd && t->sd->lazy) complete_lazy(t);
+                if (!t->size) { ok = false; return 0; }
+                return n.kind == BP::ExprNode::SizeofType ? u64(t->size) : u64(t->align);
+            }
+            case BP::ExprNode::QualStatic: {
+                // Fast direct recursion for pure single-pack-peel partial specializations (e.g. ListHash<TypeList<Tail...>>).
+                if (n.target_td == td && n.member_sym == bp->member_sym && n.targs.size() == 1
+                    && n.targs[0].is_type && n.targs[0].ty.kind == BP::TypeExpr::TemplateInst
+                    && n.targs[0].ty.targs.size() == 1 && n.targs[0].ty.targs[0].is_type
+                    && n.targs[0].ty.targs[0].ty.kind == BP::TypeExpr::PackExpand
+                    && td->partials.size() == 1 && body_td == td->partials.begin()[0]
+                    && body_td->params.size() == 2 && body_td->params[0].is_type
+                    && body_td->params[1].is_type && body_td->params[1].is_pack
+                    && sd->primary_args.size() == 1 && sd->primary_args[0].second.ty
+                    && sd->primary_args[0].second.ty->is_struct()
+                    && sd->primary_args[0].second.ty->sd->tmpl == n.targs[0].ty.target_td) {
+                    const Type* const* ptr = nullptr;
+                    usize len = 0;
+                    if (get_pack_slice(n.targs[0].ty.targs[0].ty.sym, fr, ptr, len) && len > 0) {
+                        Frame next{true, 0, 0, body_td->params[0].sym, const_cast<Type*>(ptr[0]),
+                                   body_td->params[1].sym, ptr + 1, len - 1};
+                        return self_e(self_e, self_t, bp->root, next);
+                    }
+                }
+                Vec<TArg> rargs;
+                rargs.reserve(n.targs.size());
+                for (const BP::TArgExpr& ae : n.targs) {
+                    if (!ae.is_type) {
+                        rargs.push_back({nullptr, i64(self_e(self_e, self_t, ae.val_node, fr))});
+                    } else if (ae.ty.kind == BP::TypeExpr::PackExpand) {
+                        const Type* const* ptr = nullptr;
+                        usize len = 0;
+                        if (!get_pack_slice(ae.ty.sym, fr, ptr, len)) { ok = false; return 0; }
+                        for (usize i = 0; i < len; ++i) rargs.push_back({const_cast<Type*>(ptr[i]), 0});
+                    } else {
+                        Type* rt = self_t(self_t, self_e, ae.ty, fr);
+                        if (!ok || !rt) { ok = false; return 0; }
+                        rargs.push_back({rt, 0});
+                    }
+                }
+                if (!ok) return 0;
+                Type* inst = instantiate_class(n.target_td, std::move(rargs));
+                if (!inst || !inst->is_struct() || !inst->sd) { ok = false; return 0; }
+                if (inst->sd->lazy) complete_lazy(inst);
+                i64 slot = static_slot(inst->sd, n.member_sym, false);
+                if (slot < 0 || !inst->sd->statics[slot].second->const_init) { ok = false; return 0; }
+                return u64(inst->sd->statics[slot].second->const_value);
+            }
+            case BP::ExprNode::Unary: {
+                u64 a = self_e(self_e, self_t, n.a, fr);
+                if (n.op == Tok::Minus) return 0u - a;
+                if (n.op == Tok::Tilde) return ~a;
+                if (n.op == Tok::Bang) return a == 0 ? 1u : 0u;
+                return a;
+            }
+            case BP::ExprNode::Binary: {
+                u64 a = self_e(self_e, self_t, n.a, fr);
+                u64 b = self_e(self_e, self_t, n.b, fr);
+                if (!ok) return 0;
+                switch (n.op) {
+                    case Tok::Plus: return a + b;
+                    case Tok::Minus: return a - b;
+                    case Tok::Star: return a * b;
+                    case Tok::Slash: if (!b) { ok = false; return 0; } return bp->is_unsigned ? a / b : u64(i64(a) / i64(b));
+                    case Tok::Percent: if (!b) { ok = false; return 0; } return bp->is_unsigned ? a % b : u64(i64(a) % i64(b));
+                    case Tok::Amp: return a & b;
+                    case Tok::Pipe: return a | b;
+                    case Tok::Caret: return a ^ b;
+                    case Tok::Shl: return a << (b & 63);
+                    case Tok::Shr: return bp->is_unsigned ? (a >> (b & 63)) : u64(i64(a) >> (b & 63));
+                    default: ok = false; return 0;
+                }
+            }
+        }
+        ok = false;
+        return 0;
+    };
+    auto eval_type = [&](auto&& self_t, auto&& self_e, const BP::TypeExpr& te, const Frame& fr) -> Type* {
+        if (!ok) return nullptr;
+        if (te.kind == BP::TypeExpr::TParam) {
+            if (fr.active && te.sym == fr.head_sym) return fr.head_ty;
+            const TArg* a = lookup_bind(te.sym);
+            if (!a || !a->ty || a->ty->pack) { ok = false; return nullptr; }
+            return a->ty;
+        }
+        // Fast direct recursion for indexed pack-peel partial specializations (e.g. TypeAt<I-1, TypeList<Tail...>>).
+        if (te.kind == BP::TypeExpr::QualType && te.target_td == td && te.member_sym == bp->member_sym
+            && te.targs.size() == 2 && !te.targs[0].is_type && te.targs[1].is_type
+            && te.targs[1].ty.kind == BP::TypeExpr::TemplateInst && te.targs[1].ty.targs.size() == 1
+            && te.targs[1].ty.targs[0].is_type && te.targs[1].ty.targs[0].ty.kind == BP::TypeExpr::PackExpand
+            && td->partials.size() == 2 && body_td->params.size() == 3
+            && !body_td->params[0].is_type && body_td->params[1].is_type
+            && body_td->params[2].is_type && body_td->params[2].is_pack
+            && sd->primary_args.size() == 2 && sd->primary_args[1].second.ty
+            && sd->primary_args[1].second.ty->is_struct()
+            && sd->primary_args[1].second.ty->sd->tmpl == te.targs[1].ty.target_td) {
+            TemplateDef* base_ps = td->partials.begin()[0] == body_td ? td->partials.begin()[1] : td->partials.begin()[0];
+            BP* base_bp = get_trait_blueprint(td, base_ps);
+            if (base_bp->kind == BP::TypeAlias && base_bp->member_sym == bp->member_sym
+                && base_bp->alias_ty.kind == BP::TypeExpr::TParam && base_ps->params.size() == 2
+                && base_bp->alias_ty.sym == base_ps->params[0].sym
+                && base_ps->args_pos + 1 < toks_.size() && toks_[base_ps->args_pos + 1].kind == Tok::IntLit
+                && toks_[base_ps->args_pos + 1].ival == 0) {
+                i64 next_i = i64(self_e(self_e, self_t, te.targs[0].val_node, fr));
+                const Type* const* ptr = nullptr;
+                usize len = 0;
+                if (ok && get_pack_slice(te.targs[1].ty.targs[0].ty.sym, fr, ptr, len) && len > 0) {
+                    if (next_i == 0) return const_cast<Type*>(ptr[0]);
+                    if (next_i > 0) {
+                        Frame next{true, body_td->params[0].sym, next_i, body_td->params[1].sym,
+                                   const_cast<Type*>(ptr[0]), body_td->params[2].sym, ptr + 1, len - 1};
+                        return self_t(self_t, self_e, bp->alias_ty, next);
+                    }
+                }
+            }
+        }
+        Vec<TArg> rargs;
+        rargs.reserve(te.targs.size());
+        for (const BP::TArgExpr& ae : te.targs) {
+            if (!ae.is_type) {
+                rargs.push_back({nullptr, i64(self_e(self_e, self_t, ae.val_node, fr))});
+            } else if (ae.ty.kind == BP::TypeExpr::PackExpand) {
+                const Type* const* ptr = nullptr;
+                usize len = 0;
+                if (!get_pack_slice(ae.ty.sym, fr, ptr, len)) { ok = false; return nullptr; }
+                for (usize i = 0; i < len; ++i) rargs.push_back({const_cast<Type*>(ptr[i]), 0});
+            } else {
+                Type* rt = self_t(self_t, self_e, ae.ty, fr);
+                if (!ok || !rt) { ok = false; return nullptr; }
+                rargs.push_back({rt, 0});
+            }
+        }
+        if (!ok) return nullptr;
+        Type* inst = instantiate_class(te.target_td, std::move(rargs));
+        if (!inst || !inst->is_struct() || !inst->sd) { ok = false; return nullptr; }
+        if (te.kind == BP::TypeExpr::TemplateInst) return inst;
+        if (inst->sd->lazy) complete_lazy(inst);
+        for (const auto& [s, nt] : inst->sd->nested)
+            if (s == te.member_sym) return nt;
+        ok = false;
+        return nullptr;
+    };
+
+    Frame init_fr;
+    if (bp->kind == BP::TypeAlias) {
+        Type* resolved = eval_type(eval_type, eval_expr, bp->alias_ty, init_fr);
+        if (!ok || !resolved) return false;
+        st->size = 1;
+        st->align = 1;
+        sd->complete = true;
+        sd->pod_layout = true;
+        sd->user_class = !td->runtime;
+        sd->nested.push_back({bp->member_sym, resolved});
+        mark_member_name(bp->member_sym);
+        return true;
+    }
+    i64 val = i64(eval_expr(eval_expr, eval_type, bp->root, init_fr));
+    if (!ok) return false;
+    st->size = 1;
+    st->align = 1;
+    sd->complete = true;
+    sd->pod_layout = true;
+    sd->user_class = !td->runtime;
+    Var* g = arena().make<Var>();
+    g->name = bp->member_sym;
+    g->ty = Types::qual(bp->scalar_ty, Type::cv_const);
+    g->global = true;
+    g->is_const = true;
+    g->const_init = true;
+    g->const_value = val;
+    g->loc = bp->loc;
+    g->data().assign(g->ty->size, 0);
+    std::memcpy(g->data().data(), &val, min<usize>(8, g->ty->size));
+    prog_.globals.push_back(g);
+    sd->statics.push_back({bp->member_sym, g});
+    mark_member_name(bp->member_sym);
+    return true;
+}
+
 void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     StructDef* sd = st->sd;
+    TemplateDef* body_td = ps ? ps : td;
+    if (!td->owner && td->members.empty() && try_apply_trait_blueprint(td, body_td, st)) return;
     SavedState s = enter_template(td->ns);
     cur_class_ = nullptr;
     this_var_ = nullptr;
@@ -6315,7 +6844,6 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     bind_template_params(sd->bindings);
     declare(td->name, EntryKind::Type, st, 0, {});
     static const bool user_lazy_members = !std::getenv("FTLC_NO_USER_LAZY_MEMBERS");
-    TemplateDef* body_td = ps ? ps : td;
     if ((td->runtime && lazy_members_marked(body_td))
         || (!td->runtime && user_lazy_members && body_td->lazy_marked != 0)) {
         sd->vec_members = td->runtime && is_hook(td->name, HookId::lib_vec_members);
