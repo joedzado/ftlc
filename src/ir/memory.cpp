@@ -474,11 +474,11 @@ struct LocalScan {
         bool var;
     };
     usize n = 0;
-    Vec<Inst*> slot;
-    Vec<i64> off;
-    Vec<u8> bad;
-    Vec<Inst*> allocas;
-    Vec<Access> acc;
+    Scratch<Vec<Inst*>> slot;
+    Scratch<Vec<i64>> off;
+    Scratch<Vec<u8>> bad;
+    Scratch<Vec<Inst*>> allocas;
+    Scratch<Vec<Access>> acc;
     Vec<Region> keep;
     UnorderedMap<i32, Pair<i64, i64>> var_index;
     static constexpr int bad_use = 1, bounded_var_use = 2, rechecking = 4, vector_use = 8;
@@ -499,7 +499,7 @@ struct LocalScan {
         for (const Access& x : acc)
             if (auto it = moved.find(x.i); it == moved.end()) out.push_back(x);
             else out.insert(out.end(), it->second.begin(), it->second.end());
-        acc = std::move(out);
+        acc.assign(out.begin(), out.end());
         moved.clear();
         n = usize(f.next_id);
         slot.resize(n, nullptr), off.resize(n, 0);
@@ -1307,14 +1307,14 @@ bool sroa(Function& f, Sroa how) {
             return is_ivec_ty(x.i->mem) && sc.bad[x.a->id] != LocalScan::vector_local;
         });
     if (scanned && any_of(sc.allocas, [&](Inst* a) { return sc.bad[a->id] == LocalScan::vector_local; })) {
-        Vec<u8> scalar_bad = sc.bad;
+        Vec<u8> scalar_bad(sc.bad.begin(), sc.bad.end());
         for (Inst* a : sc.allocas) {
             u8& b = sc.bad[a->id];
             scalar_bad[a->id] = b == LocalScan::vector_local ? LocalScan::bad_use : b;
             b = b == LocalScan::vector_local ? b : 1;
         }
         split = split_scalar_allocas_scanned(f, sc);
-        sc.bad = std::move(scalar_bad);
+        sc.bad.assign(scalar_bad.begin(), scalar_bad.end());
         erase_if(sc.acc, [&](const LocalScan::Access& x) { return sc.bad[x.a->id] == LocalScan::bad_use; });
     }
     if (scanned && how.scalars) {
