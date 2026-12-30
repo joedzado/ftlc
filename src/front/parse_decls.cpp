@@ -5056,6 +5056,7 @@ bool Parser::defer_prelude_function() {
             || interner().name(s).starts_with("operator"))
             continue;
         usize e = closer(k + 1);
+        if (toks_[e].kind == Tok::Eof) return false;
         Tok after = toks_[e + 1].kind;
         bool req = after == Tok::Ident && toks_[e + 1].sym == S_requires;
         if (((after == Tok::Semi || after == Tok::Assign) && tmpl) || after == Tok::LBrace || after == Tok::LazyBody
@@ -5100,23 +5101,283 @@ bool Parser::defer_prelude_function() {
     return true;
 }
 
+void Parser::defer_user_decl(u32 name, usize end) {
+    if (name >= decl_pending_.size()) decl_pending_.resize(max<usize>(name + 1, table_.size()));
+    decl_open_ += !decl_pending_[name];
+    decl_pending_[name] |= 0x10;
+    ++pending_marks_;
+    user_deferred_[name].push_back({pos_, cur_ns_, u32(tu_count_)});
+    pos_ = end;
+}
+
+bool Parser::defer_user_header_decl() {
+    static const bool disabled = std::getenv("FTLC_NO_DEFER_HDR") != nullptr;
+    if (disabled) return false;
+    usize k = pos_;
+    while (toks_[k].kind == Tok::LBrack && toks_[k + 1].kind == Tok::LBrack) {
+        usize cl = closer(k);
+        if (toks_[cl].kind == Tok::Eof) return false;
+        k = cl + 1;
+    }
+    auto stop = [](Tok t) {
+        return t == Tok::Eof || t == Tok::Semi || t == Tok::LBrace || t == Tok::RBrace || t == Tok::LazyBody;
+    };
+    // Case 1: using Name = ...;
+    if (toks_[k].kind == Tok::KwUsing && toks_[k + 1].kind == Tok::Ident && toks_[k + 2].kind == Tok::Assign) {
+        u32 name = toks_[k + 1].sym;
+        usize j = k + 3;
+        for (int d = 0;; ++j) {
+            Tok t = toks_[j].kind;
+            if (t == Tok::Eof || t == Tok::LBrace || t == Tok::RBrace || t == Tok::LazyBody) return false;
+            if (t == Tok::LParen || t == Tok::LBrack) ++d;
+            else if (t == Tok::RParen || t == Tok::RBrack) --d;
+            else if (t == Tok::Semi && d == 0) break;
+        }
+        defer_user_decl(name, j + 1);
+        return true;
+    }
+    // Case 2: template <...> struct/class (including partial/explicit specializations) or function template
+    if (toks_[k].kind != Tok::KwTemplate || toks_[k + 1].kind != Tok::Lt) return false;
+    bool explicit_spec = toks_[k + 2].kind == Tok::Gt;
+    k += 2;
+    for (int a = 1, d = 0; a > 0; ++k) {
+        Tok t = toks_[k].kind;
+        if (stop(t)) return false;
+        if (t == Tok::LParen || t == Tok::LBrack) ++d;
+        else if (t == Tok::RParen || t == Tok::RBrack) --d;
+        else if (d == 0) a += angle_nesting(t);
+    }
+    while (toks_[k].kind == Tok::LBrack && toks_[k + 1].kind == Tok::LBrack) {
+        usize cl = closer(k);
+        if (toks_[cl].kind == Tok::Eof) return false;
+        k = cl + 1;
+    }
+    if (toks_[k].kind == Tok::Ident && toks_[k].sym == S_requires) return false;
+    if ((toks_[k].kind == Tok::KwStruct || toks_[k].kind == Tok::KwClass) && toks_[k + 1].kind == Tok::Ident) {
+        u32 cname = toks_[k + 1].sym;
+        usize j = k + 2;
+        if (toks_[j].kind == Tok::Lt) {
+            ++j;
+            for (int a = 1, d = 0; a > 0; ++j) {
+                Tok t = toks_[j].kind;
+                if (stop(t)) return false;
+                if (t == Tok::LParen || t == Tok::LBrack) ++d;
+                else if (t == Tok::RParen || t == Tok::RBrack) --d;
+                else if (d == 0) a += angle_nesting(t);
+            }
+        }
+        if (toks_[j].kind == Tok::Ident && toks_[j].sym == S_final) ++j;
+        if (toks_[j].kind != Tok::LBrace && toks_[j].kind != Tok::Colon && toks_[j].kind != Tok::Semi) return false;
+        while (toks_[j].kind != Tok::LBrace && toks_[j].kind != Tok::Semi) {
+            Tok t = toks_[j].kind;
+            if (t == Tok::Eof || t == Tok::RBrace || t == Tok::LazyBody) return false;
+            if (t == Tok::LParen) j = closer(j);
+            ++j;
+        }
+        if (toks_[j].kind == Tok::LBrace) {
+            j = closer(j);
+            if (toks_[j].kind == Tok::Eof || toks_[j + 1].kind != Tok::Semi) return false;
+            ++j;
+        }
+        defer_user_decl(cname, j + 1);
+        return true;
+    }
+    if (explicit_spec) return false;
+    static const u32 sym_decltype = interner().intern("decltype"), sym_attr = interner().intern("__attribute__");
+    u32 name = 0;
+    usize m = 0;
+    for (int a = 0; !name; ++k) {
+        Tok t = toks_[k].kind;
+        if (stop(t) || t == Tok::Assign || (t == Tok::Ident && toks_[k].sym == S_operator)) return false;
+        if (t == Tok::LParen || t == Tok::LBrack) {
+            k = closer(k);
+            continue;
+        }
+        a += angle_nesting(t);
+        if (a != 0 || t != Tok::Ident || toks_[k + 1].kind != Tok::LParen) continue;
+        u32 s = toks_[k].sym;
+        Tok before = k > pos_ ? toks_[k - 1].kind : Tok::Eof;
+        if (s == S_requires || s == sym_decltype || s == sym_attr || before == Tok::ColonColon || before == Tok::Tilde
+            || interner().name(s).starts_with("operator"))
+            continue;
+        usize e = closer(k + 1);
+        if (toks_[e].kind == Tok::Eof) return false;
+        Tok after = toks_[e + 1].kind;
+        bool req = after == Tok::Ident && toks_[e + 1].sym == S_requires;
+        if (after == Tok::LBrace || after == Tok::LazyBody || after == Tok::KwNoexcept || after == Tok::Arrow || req)
+            name = s, m = e + 1;
+        else k = e;
+    }
+    for (k = m;; ++k) {
+        Tok t = toks_[k].kind;
+        if (t == Tok::Eof || t == Tok::RBrace || t == Tok::Semi) return false;
+        if (t == Tok::LazyBody) break;
+        if (t == Tok::LParen || t == Tok::LBrack) {
+            k = closer(k);
+            continue;
+        }
+        if (t != Tok::LBrace) continue;
+        usize open = k;
+        k = closer(k);
+        if (toks_[k].kind == Tok::Eof) return false;
+        auto is_requires = [&](usize i) {
+            Tok p = toks_[i - 1].kind;
+            return toks_[i].kind == Tok::Ident && toks_[i].sym == S_requires
+                && ((p == Tok::Ident && toks_[i - 1].sym == S_requires) || p == Tok::AmpAmp || p == Tok::PipePipe
+                    || p == Tok::LParen || p == Tok::Bang || p == Tok::Comma);
+        };
+        bool req_expr = is_requires(open - 1);
+        if (!req_expr && toks_[open - 1].kind == Tok::RParen)
+            for (usize i = open - 1, d = 0; i > m; --i) {
+                if (toks_[i].kind == Tok::RParen) ++d;
+                else if (toks_[i].kind == Tok::LParen && --d == 0) {
+                    req_expr = is_requires(i - 1);
+                    break;
+                }
+            }
+        if (!req_expr) break;
+    }
+    defer_user_decl(name, k + 1);
+    return true;
+}
+
+void Parser::parse_user_deferred(const Vec<UserDeferred>& items) {
+    SavedState st = save();
+    int sv_decl_ns = decl_ns_;
+    Type* sv_qual = qual_class_;
+    bool sv_trailing = trailing_ret_, sv_noexcept = last_noexcept_, sv_user_std = in_user_std_,
+         sv_noexcept_strict = last_noexcept_strict_;
+    u8 sv_ret_cv = last_ret_cv_;
+    Type* sv_friend = friend_class_;
+    u32 sv_sym = lazy_decl_sym_;
+    bool sv_force = force_global_, sv_sfinae = sfinae_, sv_sfinae_fail = sfinae_fail_, sv_pattern = in_pattern_;
+    bool sv_internal = exchange(decl_internal_, false), sv_inline = exchange(decl_inline_, false);
+    bool sv_ud = exchange(in_user_deferred_, true);
+    usize sv_tu = tu_count_;
+    SpecAside sv_spec;
+    if (spec_pending_) [[unlikely]] spec_aside(sv_spec);
+    fn_ = nullptr;
+    cur_class_ = body_class_ = friend_class_ = nullptr;
+    this_var_ = ret_slot_ = nullptr;
+    class_body_depth_ = 0;
+    class_inst_depth_ = 0;
+    nest_depth_ = 0;
+    no_gt_ = false;
+    split_pos_ = SIZE_MAX;
+    rename_pos_ = SIZE_MAX;
+    peek_lim_ = 0;
+    in_user_std_ = false;
+    force_global_ = decl_types_lazy_ = in_type_arg_ = ref_return_ctx_ = sfinae_ = sfinae_fail_ = in_pattern_ = false;
+    decltype_depth_ = 0;
+    no_odr_use_fn_ = nullptr;
+    usize sv_scopes = scopes_.n;
+    Vec<Vec<u32>> sv_scope_names;
+    Vec<Pair<u32, Entry>> sv_locals;
+    Vec<ClassFrame> sv_frames;
+    Vec<Pair<u32, u32>> sv_block_usings;
+    Vec<Pair<u32, const char*>> sv_range_usings;
+    Vec<RangeName> sv_range_names;
+    Vec<Pair<u32, u32>> sv_lib_usings;
+    Vec<LocalLabel> sv_labels;
+    Vec<BlockDefaults> sv_defaults;
+    Vec<BlockTag> sv_tags;
+    u32 sv_floor = floor_, sv_cond_body = cond_body_depth_, sv_cond_decl = cond_decl_depth_;
+    bool sv_demand_reading = demand_reading_;
+    if (depth() > 0) {
+        cond_body_depth_ = cond_decl_depth_ = 0;
+        for (usize d = scopes_.n - 1; d >= 1; --d)
+            for (u32 sym : scopes_.v[d])
+                for (Vec<Entry>& stk = table_[sym]; !stk.empty() && stk.back().depth == d; stk.pop_back())
+                    sv_locals.push_back({sym, stk.back()}), forget_lookup(sym);
+        for (usize d = 1; d < scopes_.n; ++d) sv_scope_names.push_back(std::move(scopes_.v[d])), scopes_.v[d].clear();
+        scopes_.n = 1;
+        floor_ = 0;
+        sv_frames.swap(class_frames_);
+        sv_block_usings.swap(block_usings_);
+        sv_range_usings.swap(range_usings_);
+        sv_range_names.swap(range_names_);
+        sv_lib_usings.swap(lib_usings_);
+        sv_labels.swap(local_labels_);
+        sv_defaults.swap(block_defaults_);
+        sv_tags.swap(block_tags_);
+    }
+    for (const UserDeferred& item : items) {
+        cur_ns_ = item.ns;
+        tu_count_ = item.tu;
+        pos_ = item.pos;
+        lazy_decl_sym_ = 0;
+        top_level();
+    }
+    if (sv_scopes > scopes_.n) {
+        for (usize d = 1; d < sv_scopes; ++d) {
+            if (d >= scopes_.v.size()) scopes_.v.emplace_back();
+            scopes_.v[d] = std::move(sv_scope_names[d - 1]);
+        }
+        scopes_.n = sv_scopes;
+        for (usize i = sv_locals.size(); i-- > 0;)
+            table_[sv_locals[i].first].push_back(sv_locals[i].second), forget_lookup(sv_locals[i].first);
+        class_frames_.swap(sv_frames);
+        block_usings_.swap(sv_block_usings);
+        range_usings_.swap(sv_range_usings);
+        range_names_.swap(sv_range_names);
+        lib_usings_.swap(sv_lib_usings);
+        local_labels_.swap(sv_labels);
+        block_defaults_.swap(sv_defaults);
+        block_tags_.swap(sv_tags);
+        floor_ = sv_floor;
+        cond_body_depth_ = sv_cond_body;
+        cond_decl_depth_ = sv_cond_decl;
+    }
+    tu_count_ = sv_tu;
+    in_user_deferred_ = sv_ud;
+    lazy_decl_sym_ = sv_sym;
+    force_global_ = sv_force;
+    decl_internal_ = sv_internal, decl_inline_ = sv_inline;
+    if (sv_spec.pending) [[unlikely]] spec_back(sv_spec);
+    sfinae_ = sv_sfinae;
+    sfinae_fail_ = sv_sfinae_fail;
+    in_pattern_ = sv_pattern;
+    demand_reading_ = sv_demand_reading;
+    friend_class_ = sv_friend;
+    last_ret_cv_ = sv_ret_cv;
+    in_user_std_ = sv_user_std;
+    last_noexcept_ = sv_noexcept;
+    last_noexcept_strict_ = sv_noexcept_strict;
+    trailing_ret_ = sv_trailing;
+    qual_class_ = sv_qual;
+    decl_ns_ = sv_decl_ns;
+    restore(st);
+}
+
 void Parser::declare_pending(u32 sym, int demand) {
     u8 how = decl_pending_[sym];
+    bool has_user = (how & 0x10) != 0;
     if (demand == 0 || (demand == 1 && lib_prefix_ && !(how & 4))) how &= 1;
     how &= 3;
-    if (!how) return;
-    bool tmpl = how & 1 && decl_pending_[sym] & 8;
-    decl_pending_[sym] &= u8(~(how | (how & 2 ? 4 : 0) | (how & 1 ? 8 : 0)));
-    decl_open_ -= !decl_pending_[sym];
-    if (how & 2) demand_records(sym);
-    if (!(how & 1)) return;
-    Vec<Pair<usize, u32>> at = {{decl_at_[sym] - 1, sym}};
-    decl_at_[sym] = 0;
-    if (auto it = decl_more_.find(sym); it != decl_more_.end()) {
-        for (usize p : it->second) at.push_back({p, sym});
-        decl_more_.erase(it);
+    if (how) {
+        bool tmpl = how & 1 && decl_pending_[sym] & 8;
+        decl_pending_[sym] &= u8(~(how | (how & 2 ? 4 : 0) | (how & 1 ? 8 : 0)));
+        decl_open_ -= !decl_pending_[sym];
+        if (how & 2) demand_records(sym);
+        if (how & 1) {
+            Vec<Pair<usize, u32>> at = {{decl_at_[sym] - 1, sym}};
+            decl_at_[sym] = 0;
+            if (auto it = decl_more_.find(sym); it != decl_more_.end()) {
+                for (usize p : it->second) at.push_back({p, sym});
+                decl_more_.erase(it);
+            }
+            parse_library_at(at, false, tmpl);
+        }
     }
-    parse_library_at(at, false, tmpl);
+    if (has_user && (decl_pending_[sym] & 0x10)) {
+        decl_pending_[sym] &= u8(~0x10);
+        decl_open_ -= !decl_pending_[sym];
+        if (auto it = user_deferred_.find(sym); it != user_deferred_.end()) {
+            Vec<UserDeferred> items = std::move(it->second);
+            user_deferred_.erase(it);
+            parse_user_deferred(items);
+        }
+    }
 }
 
 void Parser::parse_library_at(const Vec<Pair<usize, u32>>& at, bool to_next, bool proper) {
@@ -5139,6 +5400,8 @@ void Parser::parse_library_at(const Vec<Pair<usize, u32>>& at, bool to_next, boo
     cur_ns_ = 0;
     no_gt_ = false;
     split_pos_ = SIZE_MAX;
+    rename_pos_ = SIZE_MAX;
+    peek_lim_ = 0;
     in_user_std_ = false;
     force_global_ = decl_types_lazy_ = in_type_arg_ = ref_return_ctx_ = sfinae_ = sfinae_fail_ = in_pattern_ = false;
     decltype_depth_ = 0;
@@ -6300,6 +6563,7 @@ void Parser::top_level() {
         in_user_std_ = in_user_std_ || in_user_std;
         while (!accept(Tok::RBrace)) {
             if (is(Tok::Eof)) fatal(peek().loc(), "unterminated namespace");
+            if (can_defer_user_header() && defer_user_header_decl()) continue;
             if (recoverable()) guarded_top_level();
             else top_level();
         }
@@ -7826,7 +8090,10 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     else if (fresh && !in_runtime()) (weak_definition() || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
     else if (g->undefined && weak_definition()) g->undefined = false, g->weak_undef = true;
     if (weak_definition() || pragma_weak(name)) made_weak(g);
-    if (tu_main_lines_ && ds.is_inline && cxx() && (!ds.is_extern || init || paren)) inline_var_defined_.insert(g);
+    if (tu_main_lines_ && ds.is_inline && cxx() && (!ds.is_extern || init || paren)) {
+        inline_var_defined_.insert(g);
+        if (parse_setup.cross_shard && !g->tls && !decl_internal_) g->cross_shard_inline = true;
+    }
     if (cxx() && ty->kind == TypeKind::Ref) {
         if (paren && args.size() == 1) init = args[0];
         else if (paren && args.size() > 1) {

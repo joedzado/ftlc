@@ -24,6 +24,7 @@ Program Parser::run() {
         if (pos_ >= lazy_decl_end_ && pos_ < user_start_ && !in_c_lib()
             && (defer_prelude_alias() || defer_prelude_function()))
             continue;
+        if (can_defer_user_header() && defer_user_header_decl()) continue;
         lib_prefix_ = pos_ < user_start_;
         if (recoverable()) guarded_top_level();
         else top_level();
@@ -199,6 +200,47 @@ Program Parser::run() {
                 }
                 if (kind == 'U') {
                     if (!name.empty()) parse_setup.shard_undef_syms.insert(String(name));
+                    continue;
+                }
+                if (kind == 'I') {
+                    usize s1 = name.find(' ');
+                    usize s2 = s1 == StringView::npos ? StringView::npos : name.find(' ', s1 + 1);
+                    usize s3 = s2 == StringView::npos ? StringView::npos : name.find(' ', s2 + 1);
+                    if (s1 != StringView::npos && s2 != StringView::npos && s3 != StringView::npos) {
+                        String sym(name.substr(0, s1));
+                        u32 sz = u32(std::strtoul(String(name.substr(s1 + 1, s2 - s1 - 1)).c_str(), nullptr, 10));
+                        u32 al = u32(std::strtoul(String(name.substr(s2 + 1, s3 - s2 - 1)).c_str(), nullptr, 10));
+                        StringView rest = name.substr(s3 + 1);
+                        usize s4 = rest.find(' ');
+                        StringView hex = s4 == StringView::npos ? rest : rest.substr(0, s4);
+                        StringView rels = s4 == StringView::npos ? StringView() : rest.substr(s4 + 1);
+                        ParseSetup::ShardInlineVar iv;
+                        iv.size = sz;
+                        iv.align = al ? al : 8;
+                        if (hex.size() >= 2 && hex != "0") {
+                            auto hv = [](char c) -> u8 {
+                                return c >= '0' && c <= '9' ? u8(c - '0')
+                                     : c >= 'a' && c <= 'f' ? u8(c - 'a' + 10)
+                                     : c >= 'A' && c <= 'F' ? u8(c - 'A' + 10) : 0;
+                            };
+                            iv.data.reserve(hex.size() / 2);
+                            for (usize hi = 0; hi + 1 < hex.size(); hi += 2)
+                                iv.data.push_back(u8((hv(hex[hi]) << 4) | hv(hex[hi + 1])));
+                        }
+                        for (usize rp = 0; rp < rels.size(); ) {
+                            usize cm = rels.find(',', rp);
+                            if (cm == StringView::npos) cm = rels.size();
+                            StringView item = rels.substr(rp, cm - rp);
+                            rp = cm + 1;
+                            if (usize co = item.find(':'); co != StringView::npos) {
+                                u32 off = u32(std::strtoul(String(item.substr(0, co)).c_str(), nullptr, 10));
+                                i64 add = std::strtoll(String(item.substr(co + 1)).c_str(), nullptr, 10);
+                                iv.self_relocs.push_back({off, add});
+                            }
+                        }
+                        parse_setup.shard_inline_vars.try_emplace(sym, std::move(iv));
+                        parse_setup.shard_undef_syms.insert(std::move(sym));
+                    }
                     continue;
                 }
                 if (!name.empty()) parse_setup.shard_undef_syms.insert(String(name));

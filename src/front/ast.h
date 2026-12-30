@@ -466,7 +466,8 @@ struct Var {
     bool header_code_use : 1 = false;
     bool own_name : 1 = false;
     bool spec_def = false;
-    bool unused_cand = false;
+    bool unused_cand : 1 = false;
+    bool cross_shard_inline : 1 = false;
     SrcLoc loc;
     Type* ty;
     i64 const_value = 0;

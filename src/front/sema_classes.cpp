@@ -8924,11 +8924,22 @@ void Parser::flex_storage(Var* g, Type* ty, Expr* init) {
 Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u8& dcv, Type*& auto_first) {
     bool is_const = ds.is_const || ds.is_constexpr, tls = ds.is_tls;
     bool no_ptr_int = exchange(ce_no_ptr_int_, false);
-    String uname = String(interner().name(name)) + "." + std::to_string(static_counter_++);
+    bool shared_inline = parse_setup.cross_shard && cxx() && !tls && fn_ && !fn_->runtime
+        && !(fn_->attrs & FnAttr::Internal) && (fn_->declared_inline || fn_->tmpl_inst || fn_->cls);
+    String uname;
+    if (shared_inline) {
+        u32 ord = 0;
+        for (const auto& entry : fn_statics_)
+            if (entry.fn == fn_) ++ord;
+        uname = IR::cxx_mangle_func(fn_) + "::" + String(interner().name(name)) + "#" + std::to_string(ord);
+    } else {
+        uname = String(interner().name(name)) + "." + std::to_string(static_counter_++);
+    }
     Pair<Var*, Var*>* fs = field_static();
     Var* g = fs && fs->first ? fs->first : new_global(uname, ty);
     g->loc = loc;
     Var* guard = fs && fs->second ? fs->second : new_global(uname + ".guard", long_type);
+    if (shared_inline) g->cross_shard_inline = guard->cross_shard_inline = true;
     if (fs) *fs = {g, guard}, g->relocs().clear();
     g->tls = guard->tls = tls;
     note_section(g, ds.from, pos_);

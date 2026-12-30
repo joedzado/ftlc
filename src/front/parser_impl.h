@@ -13,6 +13,7 @@
 #include "front/libimage.h"
 
 namespace Ftl {
+namespace IR { String cxx_mangle_func(const Func* f); }
 
 using TBound = SmallVec<bool, 16>;
 using CtadFixed = Vec<Pair<usize, TArg>>;
@@ -4392,6 +4393,22 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool defer_runtime_table(u32 name, usize k);
     bool defer_prelude_alias();
     bool defer_prelude_function();
+    struct UserDeferred {
+        usize pos;
+        u32 ns;
+        u32 tu;
+    };
+    UnorderedMap<u32, Vec<UserDeferred>> user_deferred_;
+    bool in_user_deferred_ = false;
+    bool can_defer_user_header() const {
+        return cxx() && !in_runtime() && !in_user_std_ && !user_extern_c_ && !in_user_deferred_
+            && !cur_class_ && depth() == 0 && pos_ >= user_start_
+            && tu_main_lines_ && !in_tu_main(toks_[pos_].loc())
+            && (cur_ns_ == 0 || nss_[cur_ns_].sym != 0);
+    }
+    bool defer_user_header_decl();
+    void defer_user_decl(u32 name, usize end);
+    void parse_user_deferred(const Vec<UserDeferred>& items);
     void defer_decl(u32 name, usize end);
     void declare_pending(u32 sym, int demand = 1);
     bool lib_prefix_ = false;

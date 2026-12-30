@@ -1331,7 +1331,7 @@ Type* Parser::named_base(Type* c, u32 sym, BaseSeen& seen) {
 }
 
 const Entry* Parser::lookup_scopes(u32 sym) const {
-    if (sym < decl_pending_.size() && decl_pending_[sym] && (!(decl_pending_[sym] & 8) || !hidden_locally(sym)))
+    if (sym < decl_pending_.size() && decl_pending_[sym] && (!(decl_pending_[sym] & 0x18) || !hidden_locally(sym)))
         const_cast<Parser*>(this)->declare_pending(sym);
     if (!class_frames_.empty())
         if (const Entry* c = frame_entry(sym, true); c && !type_lookup_hides(*c)) {
@@ -1470,8 +1470,8 @@ Func* Parser::runtime_func(StringView name) {
     if (!demand_library(lx_.lib_load, sym, lx_, recs)) return false;
     for (auto [p, key] : recs)
         if (key < decl_pending_.size() && (decl_pending_[key] & 2)) {
-            decl_open_ -= !(decl_pending_[key] & 1);
-            decl_pending_[key] &= 9;
+            decl_open_ -= !(decl_pending_[key] & 0x11);
+            decl_pending_[key] &= 0x19;
         }
     Token end = toks_.back();
     end.kind = Tok::Eof;

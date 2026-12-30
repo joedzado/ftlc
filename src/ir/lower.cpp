@@ -412,6 +412,7 @@ class Lowerer {
             gl.tls = g->tls;
             gl.lazy_guard = g->lazy_guard;
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
+            gl.cross_shard_inline = g->cross_shard_inline;
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
                 if (r.target && r.target->weak_undef) [[unlikely]] {

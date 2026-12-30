@@ -27,6 +27,13 @@ struct ParseSetup {
     Vec<String> extra_rt_syms;
     StringSet shard_defined_syms;
     StringSet shard_undef_syms;
+    struct ShardInlineVar {
+        u32 size = 0;
+        u32 align = 8;
+        Vec<u8> data;
+        Vec<Pair<u32, i64>> self_relocs;
+    };
+    UnorderedMap<String, ShardInlineVar> shard_inline_vars;
 };
 extern ParseSetup parse_setup;
 

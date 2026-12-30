@@ -2196,8 +2196,20 @@ Stmt* Parser::local_decl() {
             bool again = fs && fs->first;
             Var* g = again ? fs->first : arena().make<Var>();
             if (fs) fs->first = g, g->relocs().clear();
-            String uname = String(interner().name(name)) + "." + std::to_string(static_counter_++);
+            bool shared_inline = parse_setup.cross_shard && cxx() && !ds.is_tls && fn_ && !fn_->runtime
+                && !(fn_->attrs & FnAttr::Internal) && (fn_->declared_inline || fn_->tmpl_inst || fn_->cls);
+            String uname;
+            if (shared_inline) {
+                u32 ord = 0;
+                for (const auto& entry : fn_statics_)
+                    if (entry.fn == fn_) ++ord;
+                uname = IR::cxx_mangle_func(fn_) + "::" + String(interner().name(name)) + "#" + std::to_string(ord);
+                fn_statics_.push_back({fn_, name, g});
+            } else {
+                uname = String(interner().name(name)) + "." + std::to_string(static_counter_++);
+            }
             g->name = interner().intern(uname);
+            if (shared_inline) g->cross_shard_inline = true;
             g->ty = ty, g->loc = dloc;
             g->global = true;
             g->tls = ds.is_tls;

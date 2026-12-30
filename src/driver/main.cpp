@@ -3488,6 +3488,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     parse_setup.extra_rt_syms.clear();
     parse_setup.shard_defined_syms.clear();
     parse_setup.shard_undef_syms.clear();
+    parse_setup.shard_inline_vars.clear();
 #if defined(FTL_OS_MACOS)
     if (!opt.native_obj_inputs.empty() && !opt.assembly && !object) {
         Ftl::Macos::NativeObjSet pre_objs;
@@ -3746,6 +3747,22 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.shared_lib = opt.shared_lib;
     mod.relocatable = opt.emit_macho_obj;
     mod.install_name = opt.install_name;
+    auto cxx_var_sym = [](StringView gn) -> String {
+        if (gn.find("::") == StringView::npos && gn.find_first_of(".<> #") == StringView::npos) return String(gn);
+        u64 h1 = 14695981039346656037ull, h2 = 0x9e3779b97f4a7c15ull;
+        for (char c : gn) {
+            h1 = (h1 ^ u8(c)) * 1099511628211ull;
+            h2 = (h2 ^ u8(c + 0x9du)) * 1099511628211ull;
+        }
+        static constexpr char hex[] = "0123456789abcdef";
+        String out = "__ftl_var_";
+        out.reserve(42);
+        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h1 >> s) & 0xfu]);
+        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h2 >> s) & 0xfu]);
+        return out;
+    };
+    Vec<Pair<i32, String>> inline_ext_vars;
+    StringSet inline_ext_syms;
     if (opt.emit_macho_obj) {
         StringSet export_names, internal_rt_funcs;
         UnorderedMap<String, u32> rt_name_count;
@@ -3769,7 +3786,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 mod.host_exports.push_back({f, f->name});
         }
         auto is_rt_global_name = [](StringView gn) {
-            return gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ";
+            return gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ" || gn == "__ftl_static_seq";
         };
         auto is_ext_rt_func = [&](const IR::Function* f) {
             if (!f->is_runtime || f->user_body) return false;
@@ -3796,8 +3813,20 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             return true;
         };
         UnorderedSet<i32> rt_global_ids;
-        for (usize i = 0; i < mod.globals.size(); ++i)
+        for (usize i = 0; i < mod.globals.size(); ++i) {
             if (!mod.globals[i].tls && is_rt_global_name(mod.globals[i].name)) rt_global_ids.insert(i32(i));
+            else if (!mod.globals[i].tls && mod.globals[i].cross_shard_inline) {
+                bool only_self_relocs = true;
+                for (const auto& r : mod.globals[i].relocs)
+                    if (r.global_index != i32(i)) { only_self_relocs = false; break; }
+                if (only_self_relocs) {
+                    String sym = cxx_var_sym(mod.globals[i].name);
+                    mod.reloc_ext_vars[i32(i)] = "_" + sym;
+                    inline_ext_vars.push_back({i32(i), sym});
+                    inline_ext_syms.insert(sym);
+                }
+            }
+        }
         i32 errno_g = -1;
         for (usize i = 0; i < mod.globals.size(); ++i)
             if (mod.globals[i].tls && mod.globals[i].name == "errno") {
@@ -3868,23 +3897,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         erase_if(mod.funcs, [&](const IR::Function* f) { return f != mod.main && f->blocks.empty(); });
     }
-    auto cxx_var_sym = [](StringView gn) -> String {
-        if (gn.find("::") == StringView::npos && gn.find_first_of(".<> ") == StringView::npos) return String(gn);
-        u64 h1 = 14695981039346656037ull, h2 = 0x9e3779b97f4a7c15ull;
-        for (char c : gn) {
-            h1 = (h1 ^ u8(c)) * 1099511628211ull;
-            h2 = (h2 ^ u8(c + 0x9du)) * 1099511628211ull;
-        }
-        static constexpr char hex[] = "0123456789abcdef";
-        String out = "__ftl_var_";
-        out.reserve(42);
-        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h1 >> s) & 0xfu]);
-        for (int s = 60; s >= 0; s -= 4) out.push_back(hex[(h2 >> s) & 0xfu]);
-        return out;
-    };
     if (opt.shared_lib && opt.exports.empty()) {
         for (const Ftl::Var* g : prog.globals) {
-            if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static)
+            if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static
+                || (opt.emit_macho_obj && g->cross_shard_inline))
                 continue;
             StringView gn = interner().name(g->name);
             if (gn.empty() || gn.starts_with("__")) continue;
@@ -3911,8 +3927,30 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (sent_u.insert(es.symbol).second) msg += 'U', msg += es.symbol, msg += '\n';
         for (const char* b : {"memcpy", "memset", "memmove"})
             if (sent_f.insert(b).second) msg += 'F', msg += b, msg += '\n';
+        for (const auto& [gi, sym] : inline_ext_vars) {
+            const IR::Global& gl = mod.globals[usize(gi)];
+            msg += 'I', msg += sym, msg += ' ', msg += std::to_string(gl.size), msg += ' ',
+                msg += std::to_string(gl.align ? gl.align : 8), msg += ' ';
+            if (gl.zero || gl.data.empty()) {
+                msg += '0';
+            } else {
+                static constexpr char hex[] = "0123456789abcdef";
+                for (u8 b : gl.data) msg.push_back(hex[b >> 4]), msg.push_back(hex[b & 0xfu]);
+            }
+            if (!gl.relocs.empty()) {
+                msg += ' ';
+                for (usize ri = 0; ri < gl.relocs.size(); ++ri) {
+                    if (ri) msg += ',';
+                    msg += std::to_string(gl.relocs[ri].offset);
+                    msg += ':';
+                    msg += std::to_string(gl.relocs[ri].addend);
+                }
+            }
+            msg += '\n';
+        }
         for (const auto& [_, sym] : mod.reloc_ext_vars)
-            if (sym.size() > 1 && sym[0] == '_') msg += 'V', msg += sym.substr(1), msg += '\n';
+            if (sym.size() > 1 && sym[0] == '_' && !inline_ext_syms.contains(sym.substr(1)))
+                msg += 'V', msg += sym.substr(1), msg += '\n';
         for (IR::Function* f : mod.funcs)
             for (IR::Block* b : f->blocks)
                 for (IR::Inst* i : b->insts)
@@ -4075,9 +4113,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
         UnorderedMap<String, i32> ftlc_c_vars;
         for (const Ftl::Var* g : prog.globals) {
-            if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static)
+            if (!g || g->id < 0 || g->undefined || g->weak_undef || g->tls || g->lazy_guard || g->header_static
+                || (opt.emit_macho_obj && g->cross_shard_inline))
                 continue;
             StringView gn = interner().name(g->name);
+            if (g->cross_shard_inline) {
+                ftlc_c_vars.try_emplace("_" + cxx_var_sym(gn), g->id);
+                continue;
+            }
             bool is_rt = gn == "stdin" || gn == "stdout" || gn == "stderr" || gn == "environ" || gn.starts_with("__ftl_");
             if (!has_rt_objs && !prog.external_vars.contains(g)) continue;
             if (has_rt_objs && !is_rt && !prog.external_vars.contains(g)
@@ -4178,7 +4221,36 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 mod.ftlc_vars_for_obj[sym_name] = vit->second;
                 return;
             }
-            if (!opt.dylibs.empty() && sym_name.starts_with('_')) {
+            if (has_rt_objs && sym_name == "___ftl_static_seq") {
+                i32 gi = i32(mod.globals.size());
+                IR::Global& ng = mod.globals.emplace_back();
+                ng.name = "__ftl_static_seq";
+                ng.zero = true;
+                ng.size = 8;
+                ng.align = 8;
+                ftlc_c_vars[sym_name] = gi;
+                mod.ftlc_vars_for_obj[sym_name] = gi;
+                return;
+            }
+            if (has_rt_objs && sym_name.starts_with('_')) {
+                if (auto iit = parse_setup.shard_inline_vars.find(sym_name.substr(1));
+                    iit != parse_setup.shard_inline_vars.end()) {
+                    const auto& iv = iit->second;
+                    i32 gi = i32(mod.globals.size());
+                    IR::Global& ng = mod.globals.emplace_back();
+                    ng.name = iit->first;
+                    ng.size = max<u32>(iv.size, 1);
+                    ng.align = iv.align ? iv.align : 8;
+                    ng.zero = iv.data.empty() && iv.self_relocs.empty();
+                    if (!iv.data.empty()) ng.data = iv.data;
+                    else if (!iv.self_relocs.empty()) ng.data.assign(ng.size, 0);
+                    for (const auto& [off, add] : iv.self_relocs) ng.relocs.push_back({off, -1, gi, add});
+                    ftlc_c_vars[sym_name] = gi;
+                    mod.ftlc_vars_for_obj[sym_name] = gi;
+                    return;
+                }
+            }
+            if ((!opt.dylibs.empty() || has_rt_objs) && sym_name.starts_with('_')) {
                 ensure_dylibs();
                 String cname = sym_name.substr(1);
                 if (const Ftl::Macos::DylibId* id = dylibs.lookup(cname, needed)) {
@@ -4199,6 +4271,94 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             for (const String& u : parse_setup.shard_undef_syms) resolve_undef_sym("_" + u, false);
         }
         mod.native_objs = std::move(native_objs);
+        if (!opt.shared_lib && mod.main && !mod.main->blocks.empty()
+            && (has_deferred_shards || !opt.native_obj_inputs.empty())) {
+            i32 bgi = i32(mod.globals.size());
+            IR::Global& bg = mod.globals.emplace_back();
+            bg.name = "__ftl_obj_inits_bounds";
+            bg.size = 16;
+            bg.align = 8;
+            bg.zero = false;
+            bg.data.assign(16, 0);
+
+            IR::Function* raw_call = nullptr;
+            for (IR::Function* f : mod.funcs)
+                if (f->name == "__ftl_fnptr_raw") { raw_call = f; break; }
+            if (!raw_call) {
+                raw_call = new IR::Function;
+                raw_call->name = "__ftl_fnptr_raw";
+                raw_call->ret_ty = IR::Ty::None;
+                raw_call->is_runtime = true;
+                raw_call->params.push_back(IR::Ty::I64);
+                mod.funcs.push_back(raw_call);
+            }
+
+            auto* run_fn = new IR::Function;
+            run_fn->name = "__ftl_run_obj_inits";
+            run_fn->ret_ty = IR::Ty::None;
+            run_fn->is_runtime = true;
+            auto* b0 = run_fn->new_block();
+            auto* b1 = run_fn->new_block();
+            auto* b2 = run_fn->new_block();
+            auto* b3 = run_fn->new_block();
+            auto emit = [&](IR::Block* b, IR::Op op, IR::Ty ty) {
+                IR::Inst* ins = run_fn->new_inst(op, ty);
+                b->append(ins);
+                return ins;
+            };
+            IR::Inst* base = emit(b0, IR::Op::GlobalAddr, IR::Ty::I64);
+            base->imm = bgi;
+            IR::Inst* p0 = emit(b0, IR::Op::Load, IR::Ty::I64);
+            p0->ops.push_back(base);
+            IR::Inst* c8 = emit(b0, IR::Op::Const, IR::Ty::I64);
+            c8->imm = 8;
+            IR::Inst* end_addr = emit(b0, IR::Op::Add, IR::Ty::I64);
+            end_addr->ops.push_back(base);
+            end_addr->ops.push_back(c8);
+            IR::Inst* end_p = emit(b0, IR::Op::Load, IR::Ty::I64);
+            end_p->ops.push_back(end_addr);
+            emit(b0, IR::Op::Br, IR::Ty::None);
+            b0->succs.push_back(b1);
+
+            IR::Inst* phi = emit(b1, IR::Op::Phi, IR::Ty::I64);
+            IR::Inst* cmp = emit(b1, IR::Op::Ult, IR::Ty::I32);
+            cmp->ops.push_back(phi);
+            cmp->ops.push_back(end_p);
+            IR::Inst* cbr = emit(b1, IR::Op::CondBr, IR::Ty::None);
+            cbr->ops.push_back(cmp);
+            b1->succs.push_back(b2);
+            b1->succs.push_back(b3);
+
+            IR::Inst* fptr = emit(b2, IR::Op::Load, IR::Ty::I64);
+            fptr->ops.push_back(phi);
+            IR::Inst* call_i = emit(b2, IR::Op::Call, IR::Ty::None);
+            call_i->callee = raw_call;
+            call_i->ops.push_back(fptr);
+            IR::Inst* next_p = emit(b2, IR::Op::Add, IR::Ty::I64);
+            next_p->ops.push_back(phi);
+            next_p->ops.push_back(c8);
+            emit(b2, IR::Op::Br, IR::Ty::None);
+            b2->succs.push_back(b1);
+
+            b1->preds.push_back(b0);
+            b1->preds.push_back(b2);
+            phi->ops.push_back(p0);
+            phi->ops.push_back(next_p);
+            b2->preds.push_back(b1);
+            b3->preds.push_back(b1);
+            emit(b3, IR::Op::Ret, IR::Ty::None);
+
+            mod.funcs.push_back(run_fn);
+            IR::Block* mb0 = mod.main->blocks[0];
+            usize ins_at = 0;
+            while (ins_at < mb0->insts.size()
+                   && (mb0->insts[ins_at]->op == IR::Op::Arg || mb0->insts[ins_at]->op == IR::Op::Alloca))
+                ++ins_at;
+            IR::Inst* call_run = mod.main->new_inst(IR::Op::Call, IR::Ty::None);
+            call_run->callee = run_fn;
+            call_run->block = mb0;
+            mb0->insts.insert(mb0->insts.begin() + isize(ins_at), call_run);
+        }
     }
     if (opt.emit_macho_obj) {
         for (const auto& [v, _] : undefined_vars)
@@ -5137,10 +5297,10 @@ int compile_main(Options& opt) {
         for (const Unit& u : units) (u.cxx ? n_cxx : n_c)++;
         const bool do_c_shard = n_c > 0 && n_cxx > 0;
         usize cxx_shards = 1;
-        if (n_cxx >= 12 && opt.opt_level > 0 && !std::getenv("FTLC_NO_CXX_SHARD")) {
+        if (n_cxx >= 8 && opt.opt_level > 0 && !std::getenv("FTLC_NO_CXX_SHARD")) {
             if (const char* env_s = std::getenv("FTLC_CXX_SHARDS")) {
                 int v = std::atoi(env_s);
-                if (v >= 1 && v <= 4) cxx_shards = usize(v);
+                if (v >= 1 && v <= 8) cxx_shards = usize(v);
             }
         }
         if (do_c_shard || cxx_shards > 1) {
@@ -5256,45 +5416,27 @@ int compile_main(Options& opt) {
                         rest.push_back(u);
                     }
                 }
-                // Group remaining C++ files by directory, then assign largest groups to lightest bucket
-                // with subtree affinity so files sharing project headers stay together when balanced.
-                UnorderedMap<String, Vec<const Unit*>> by_dir;
-                for (const Unit* u : rest) {
-                    usize sl = u->path.rfind('/');
-                    String dir = sl == String::npos ? String() : u->path.substr(0, sl);
-                    by_dir[dir].push_back(u);
-                }
-                Vec<Pair<u64, Vec<const Unit*>>> groups;
-                for (auto& [d, vec] : by_dir) {
-                    u64 sz = 0;
-                    for (const Unit* u : vec) sz += unit_weight(u);
-                    groups.push_back({sz, std::move(vec)});
-                }
-                u64 total_w = 0;
-                for (const Unit* u : cxx_list) total_w += unit_weight(u);
-                sort(groups, [](const auto& a, const auto& b) {
-                    return a.first != b.first ? a.first > b.first : a.second[0]->path < b.second[0]->path;
+                // Balance individual C++ units across shards (largest-first LPT) so same-directory
+                // TUs scale cleanly across all shards instead of clumping into one bucket.
+                sort(rest, [&](const Unit* a, const Unit* b) {
+                    u64 wa = unit_weight(a), wb = unit_weight(b);
+                    return wa != wb ? wa > wb : a->path < b->path;
                 });
-                for (auto& [sz, vec] : groups) {
-                    String tree = subtree_of(vec[0]->path);
+                for (const Unit* u : rest) {
                     usize best = 0;
                     u64 best_score = ~u64{0};
                     for (usize b = 0; b < cxx_shards; ++b) {
-                        if (b == 0 && !main_tree.empty() && tree == main_tree && (bucket_cost[0] + sz) * 3 <= total_w * 2) {
-                            best = 0;
-                            break;
-                        }
                         if (bucket_cost[b] < best_score) best_score = bucket_cost[b], best = b;
                     }
-                    for (const Unit* u : vec) buckets[best].push_back(u);
-                    bucket_cost[best] += sz;
+                    buckets[best].push_back(u);
+                    bucket_cost[best] += unit_weight(u);
                 }
                 if (buckets[0].empty()) {
                     buckets[0] = std::move(buckets.back());
                     buckets.pop_back();
                 }
                 for (const Unit* u : buckets[0]) parent_units.push_back(*u);
-                const char* child_threads = cxx_shards >= 3 ? "3" : "5";
+                const char* child_threads = cxx_shards >= 5 ? "2" : (cxx_shards >= 3 ? "3" : "5");
                 for (usize b = 1; b < buckets.size() && ok; ++b) {
                     if (buckets[b].empty()) continue;
                     StringSet keep;
