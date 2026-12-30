@@ -1593,9 +1593,11 @@ bool Parser::base_accessible(StructDef* n, const StructDef* b, const AccessClass
 
 bool Parser::access_denied(StructDef* n, const AccessQuery& q, const StructDef* obj, bool nonstatic) {
     if (!cxx()) return false;
+    u8 ma = member_access(n, q);
+    if ((!obj || obj == n) && (ma == 0 || ma == 4)) return false;
     ++access_asked_;
     if ((!obj || obj == n) && ((cur_class_ && cur_class_->sd == n) || (fn_ && fn_->cls && fn_->cls->sd == n))
-        && member_access(n, q) <= 2)
+        && ma <= 2)
         return false;
     Func* ctx = nullptr;
     if (sfinae_) {

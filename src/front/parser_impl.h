@@ -355,6 +355,7 @@ struct ConceptDef {
     u32 unit = 0;
     mutable u8 shape = 255;
     ConceptDef* other = nullptr;
+    UnorderedMap<Type*, u8> single_type_cache;
 };
 
 struct NameSlots {

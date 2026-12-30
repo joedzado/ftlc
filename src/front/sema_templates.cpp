@@ -8688,29 +8688,51 @@ int Parser::shape_concept(const ConceptDef* cd, const Vec<TArg>& args) {
 bool Parser::eval_concept(ConceptDef* cd, Vec<TArg> args) {
     if (!cd) return true;
     TemplateDef* td = cd->td;
-    collapse_pack(td, args);
-    InstHit& hit = inst_hit(concept_hits_, inst_hash(td, args));
-    if (hit.td == td && same_inst_args(hit.args, args)) return hit.b;
-    String key = std::to_string(reinterpret_cast<uintptr_t>(td)) + ":" + targ_key(args);
-    auto [c, fresh] = concept_cache_.try_emplace(std::move(key), 2);
-    if (!fresh) {
-        if (c->second == 2 && !td->runtime) {
-            if (sfinae_) sfinae_fail_ = true;
-            return false;
+    bool fast_single = args.size() == 1 && args[0].ty && !args[0].ty->pack && td->params.size() == 1
+        && td->params[0].is_type && !td->params[0].is_pack;
+    u8* fast_slot = nullptr;
+    if (fast_single) {
+        auto [it, fresh] = cd->single_type_cache.try_emplace(args[0].ty, 2);
+        if (!fresh) {
+            if (it->second == 2 && !td->runtime) {
+                if (sfinae_) sfinae_fail_ = true;
+                return false;
+            }
+            return it->second;
         }
-        return c->second;
+        fast_slot = &it->second;
     }
-    if (closure_concept(td, args) == 1) return c->second = 1, true;
+    u8* slow_slot = nullptr;
+    if (!fast_single) {
+        collapse_pack(td, args);
+        InstHit& hit = inst_hit(concept_hits_, inst_hash(td, args));
+        if (hit.td == td && same_inst_args(hit.args, args)) return hit.b;
+        String key = std::to_string(reinterpret_cast<uintptr_t>(td)) + ":" + targ_key(args);
+        auto [c, fresh] = concept_cache_.try_emplace(std::move(key), 2);
+        if (!fresh) {
+            if (c->second == 2 && !td->runtime) {
+                if (sfinae_) sfinae_fail_ = true;
+                return false;
+            }
+            return c->second;
+        }
+        slow_slot = &c->second;
+    }
+    auto store_res = [&](u8 v) -> bool {
+        if (fast_slot) *fast_slot = v;
+        else *slow_slot = v;
+        return v != 0;
+    };
+    if (closure_concept(td, args) == 1) return store_res(1);
     int shape = shape_concept(cd, args);
 #ifdef SHAPE_VERIFY
     if (shape >= 0) shape_seen++;
 #else
-    if (shape >= 0) return c->second = shape;
+    if (shape >= 0) return store_res(u8(shape));
 #endif
     ConceptDef* post = nullptr;
     Type* tag = nullptr;
     if (lib_redirects_) [[unlikely]] post = concept_redirect(td, cd, args, tag);
-    u8& slot = c->second;
     bool r = softly([&] {
         push_floor_scope();
         Type* sv_cls = cur_class_;
@@ -8736,12 +8758,15 @@ bool Parser::eval_concept(ConceptDef* cd, Vec<TArg> args) {
         if (tag) on.push_back(TArg{tag});
         r = eval_concept(post, std::move(on));
     }
-    slot = r;
+    if (fast_single) cd->single_type_cache[args[0].ty] = r;
+    else *slow_slot = r;
 #ifdef SHAPE_VERIFY
     if (shape >= 0 && shape != r) { String m = "SHAPE " + String(interner().name(td->name)); for (auto& a : args) m += " " + Types::str(a.ty); m += r ? " =1\n" : " =0\n"; (void)!write(2, m.data(), m.size()); }
 #endif
-    InstHit& h = inst_hit(concept_hits_, inst_hash(td, args));
-    h.td = td, h.args = std::move(args), h.b = r;
+    if (!fast_single) {
+        InstHit& h = inst_hit(concept_hits_, inst_hash(td, args));
+        h.td = td, h.args = std::move(args), h.b = r;
+    }
     return r;
 }
 
