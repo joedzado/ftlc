@@ -2231,10 +2231,15 @@ class Parser : TokenCursor, ParseState, SoftState {
         u32 n_bindings = 0;
     };
     UnorderedMap<u64, ShapeProto> shape_protos_;
-    u64 abi_type_hash(Type* t, int depth = 0);
-    bool same_abi_type(Type* a, Type* b, int depth = 0);
+    UnorderedSet<const Func*> shape_reusable_fns_;
+    UnorderedMap<u32, Vec<u32>> body_ident_syms_;
+    UnorderedMap<const Func*, u64> getter_sig_memo_;
+    bool body_uses_sym(u32 raw_pos, u32 sym);
+    u64 trivial_getter_sig(const Func* m);
+    u64 abi_type_hash(Type* t, int depth = 0, u32 skip_pos = 0);
+    bool same_abi_type(Type* a, Type* b, int depth = 0, u32 skip_pos = 0);
     bool try_shape_alias(Func* f, u32 raw_pos, u64& out_key);
-    bool is_shape_reusable_body(const Func* f) const;
+    bool is_shape_reusable_body(const Func* f);
     UnorderedMap<Pair<const TemplateDef*, const TemplateDef*>, bool, PtrPairHash> same_head_memo_;
     Vec<usize> recover_starts_;
     struct Poison {
