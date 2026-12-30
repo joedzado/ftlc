@@ -481,14 +481,14 @@ class FullUnroller {
     bool in_nest_;
     i64 local_cap_;
     i64 nested_cap_;
-    Vec<u32> const_gen_;
-    Vec<u32> copies_gen_;
-    Vec<usize> copies_val_;
-    Vec<u32> kept_gen_;
-    Vec<usize> kept_val_;
+    Scratch<Vec<u32>> const_gen_;
+    Scratch<Vec<u32>> copies_gen_;
+    Scratch<Vec<usize>> copies_val_;
+    Scratch<Vec<u32>> kept_gen_;
+    Scratch<Vec<usize>> kept_val_;
     u32 gen_ = 0;
     ValueMap vmap_;
-    Vec<Block*> bmap_;
+    Scratch<Vec<Block*>> bmap_;
     bool ext_uses_built_ = false;
     Vec<Vec<Pair<Inst*, u32>>> ext_uses_;
 
@@ -1334,7 +1334,7 @@ class FullUnroller {
             BlockMap<Block*> side_bmap;
             if (c.side_exits) side_bmap.assign(f_.blocks.size() + 1, nullptr);
             else if (bmap_.size() < f_.blocks.size() + 1) bmap_.resize(f_.blocks.size() + 1, nullptr);
-            Vec<Block*>& bmap = c.side_exits ? side_bmap : bmap_;
+            Vec<Block*>& bmap = c.side_exits ? static_cast<Vec<Block*>&>(side_bmap) : static_cast<Vec<Block*>&>(bmap_);
             for (usize k = 0; k < hphis.size(); ++k) vmap_.set(hphis[k], carried[k]);
             Block* join = skip ? joins[u] : nullptr;
             if (skip) {

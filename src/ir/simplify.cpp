@@ -1477,7 +1477,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
     bool changed = false;
     if (offered) offered->asked = false;
     offered_uses = offered, simplify_changed = &changed;
-    Vec<u32> nuses, value_uses;
+    Scratch<Vec<u32>> nuses, value_uses;
     auto single_use = [&](const Inst* v) {
         if (nuses.empty()) count_uses(f, nuses);
         return usize(v->id) < nuses.size() && nuses[v->id] == 1;
@@ -1505,7 +1505,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                 return e.q;
         return nullptr;
     };
-    Vec<u8> neg_users;
+    Scratch<Vec<u8>> neg_users;
     auto absorbs_negation = [&](const Inst* v) {
         if (neg_users.empty()) {
             neg_users.assign(usize(f.next_id), 2);
@@ -1528,7 +1528,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
         return contains(y->ops, q);
     };
     Vec<Pair<Inst*, Inst*>> muls;
-    Vec<u8> tests;
+    Scratch<Vec<u8>> tests;
     for (int pass = lower_div ? 0 : 1; pass < 2 && f.may_rem; pass += tests.empty() ? 2 : 1) for (Block* b : f.blocks)
         for (usize k = 0;; ++k) {
             {
