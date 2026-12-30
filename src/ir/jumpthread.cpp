@@ -382,7 +382,7 @@ bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64
 bool fold_edge_decided_compares(Function& f, Vec<Block*>* joins) {
     bool changed = false;
     for (Block* h : f.blocks) {
-        if (h->preds.size() < 2) continue;
+        if (h->preds.size() < 2 || h->insts.empty() || h->insts[0]->op != Op::Phi) continue;
         if (joins && h != f.blocks[0] && h->insts[0]->op == Op::Phi
             && copies_within(h->preds.size(), h->insts.size() - h->count_leading(Op::Phi) - 1)
             && std::ranges::all_of(h->preds, [&](const Block* q) { return masked_test_above(h, q); })
@@ -674,6 +674,7 @@ static bool fuse_same_cond_diamonds(Function& f) {
 }
 
 bool thread_decided_branches(Function& f, bool copy_joins) {
+    if (f.blocks.size() < 3) return false;
     bool fused = fuse_same_cond_diamonds(f);
     Vec<Block*> joins;
     bool folded = fused | fold_edge_decided_compares(f, copy_joins ? &joins : nullptr);

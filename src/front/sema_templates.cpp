@@ -11797,7 +11797,11 @@ bool Parser::is_parallel_wave_eligible(const Func* f) const {
     if (f->ty->variadic || (f->attrs & FnAttr::Naked) || f->runtime || contracts_of(const_cast<Func*>(f))) return false;
     if (f->ty->base == auto_ret_ || f->ty->base == auto_ref_ret_ || f->ty->base == decltype_auto_ret_) return false;
     Type* ret = f->ty->base;
-    if (ret->is_struct() || ret->kind == TypeKind::Ref || ret->kind == TypeKind::Array) return false;
+    bool sv_ret = ret->is_struct() && ret->sd && ret->sd->str_view && ret->sd->complete
+        && ret->sd->fields.size() == 2 && ret->sd->fields[0].offset == 0
+        && ret->sd->fields[0].ty->kind == TypeKind::Ptr && ret->sd->fields[1].offset == 8
+        && ret->sd->fields[1].ty->is_integer();
+    if ((ret->is_struct() && !sv_ret) || ret->kind == TypeKind::Ref || ret->kind == TypeKind::Array) return false;
     if (f->cls && (!f->cls->is_struct() || !f->cls->sd || !f->cls->sd->complete || !f->cls->sd->vbases.empty())) return false;
     if (late_lambdas_.contains(const_cast<Func*>(f))) return false;
     if (f->lazy->pos >= toks_.size() || toks_[f->lazy->pos].kind != Tok::LBrace) return false;
@@ -11825,6 +11829,57 @@ void Parser::try_parse_wave_worker(Func* f, LazyWaveSlot& slot) const {
         return e;
     };
     Type* ret = f->ty->base;
+    if (ret->is_struct()) {
+        if (p + 3 < toks_.size() && toks_[p].kind == Tok::KwReturn && toks_[p + 1].kind == Tok::StrLit
+            && toks_[p + 1].suffix == 0 && toks_[p + 2].kind == Tok::Semi && toks_[p + 3].kind == Tok::RBrace
+            && !f->lazy->params.empty() && ret->sd && ret->sd->str_view && ret->sd->fields.size() == 2) {
+            SrcLoc rloc = toks_[p].loc();
+            SrcLoc sloc = toks_[p + 1].loc();
+            u32 sid = toks_[p + 1].str;
+            usize slen = (*prog_.strings)[sid].size();
+            Var* sret = f->lazy->params[0];
+            auto mk_dr = [&] {
+                Expr* sv = make_expr(ExprKind::Var, sret->ty, sloc);
+                sv->var = sret;
+                Expr* dr = make_expr(ExprKind::Deref, ret, sloc);
+                dr->a = sv;
+                return dr;
+            };
+            Type* ptr_ty = ret->sd->fields[0].ty;
+            Type* sz_ty = ret->sd->fields[1].ty;
+            Expr* m0 = make_expr(ExprKind::Member, ptr_ty, sloc);
+            m0->a = mk_dr();
+            m0->ival = 0;
+            Expr* se = make_expr(ExprKind::Str, ptr_ty, sloc);
+            se->ival = i64(sid);
+            Expr* a0 = make_expr(ExprKind::Assign, ptr_ty, sloc);
+            a0->a = m0;
+            a0->b = se;
+            Stmt* s0 = make_stmt(StmtKind::Expr, sloc);
+            s0->expr = a0;
+
+            Expr* m1 = make_expr(ExprKind::Member, sz_ty, sloc);
+            m1->a = mk_dr();
+            m1->ival = 8;
+            Expr* le = make_expr(ExprKind::Int, sz_ty, sloc);
+            le->ival = i64(slen);
+            Expr* a1 = make_expr(ExprKind::Assign, sz_ty, sloc);
+            a1->a = m1;
+            a1->b = le;
+            Stmt* s1 = make_stmt(StmtKind::Expr, sloc);
+            s1->expr = a1;
+
+            Stmt* rs = make_stmt(StmtKind::Return, rloc);
+            Stmt* blk = make_stmt(StmtKind::Block, open_loc);
+            blk->list().push_back(s0);
+            blk->list().push_back(s1);
+            blk->list().push_back(rs);
+            slot.body = blk;
+            return;
+        }
+        slot.bailed = true;
+        return;
+    }
     if (p < toks_.size() && toks_[p].kind == Tok::RBrace) {
         if (ret->kind != TypeKind::Void) { slot.bailed = true; return; }
         slot.body = make_stmt(StmtKind::Block, open_loc);
