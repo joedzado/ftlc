@@ -4866,6 +4866,27 @@ int compile_main(Options& opt) {
     auto first_mention = [&](const String& p) {
         return !p.ends_with(".a") || archives.insert(canonical_path(p)).second;
     };
+    Vec<usize> par_src_idx;
+    for (usize k = 0; k < opt.inputs.size(); ++k) {
+        const char* in = opt.inputs[k];
+        if (!is_dylib_path(in) && !is_object_path(in) && std::strcmp(in, "-") != 0
+            && input_lang(opt, StringView(in), k) < Options::Lang::Asm)
+            par_src_idx.push_back(k);
+    }
+    Vec<Unit> par_units;
+    Vec<usize> par_pos;
+    if (par_src_idx.size() >= 4) {
+        par_units.resize(par_src_idx.size());
+        par_pos.assign(opt.inputs.size(), SIZE_MAX);
+        for (usize j = 0; j < par_src_idx.size(); ++j) par_pos[par_src_idx[j]] = j;
+        Ftl::parallel_runs(par_src_idx.size(), 1, par_src_idx.size() * 250000ull, [&](usize, usize lo, usize hi) {
+            for (usize j = lo; j < hi; ++j) {
+                usize k = par_src_idx[j];
+                par_units[j] = unit_from_source(opt, opt.inputs[k], &opt.include_dirs, k);
+                par_units[j].fresh = true;
+            }
+        });
+    }
     for (usize k = 0; k <= opt.inputs.size(); ++k) {
         for (usize l = 0; l < opt.libs.size(); ++l)
             if (opt.libs[l].first == k && !lib_units[l].empty() && first_mention(lib_paths[l]))
@@ -4873,8 +4894,15 @@ int compile_main(Options& opt) {
         if (k == opt.inputs.size()) break;
         const char* in = opt.inputs[k];
         if (is_dylib_path(in)) continue;
-        if (!is_object_path(in)) units.push_back(unit_from_source(opt, in, &opt.include_dirs, k)), units.back().fresh = sources = true;
-        else if (first_mention(in)) read_objects(in, units, false, &opt);
+        if (!is_object_path(in)) {
+            if (!par_pos.empty() && par_pos[k] != SIZE_MAX) {
+                units.push_back(std::move(par_units[par_pos[k]]));
+                sources = true;
+            } else {
+                units.push_back(unit_from_source(opt, in, &opt.include_dirs, k));
+                units.back().fresh = sources = true;
+            }
+        } else if (first_mention(in)) read_objects(in, units, false, &opt);
     }
     if (Ftl::target_os_macos && units.size() == 1 && ftlc_source_inputs == 1 && !libs_linked
         && input_lang(opt, opt.input) < Options::Lang::Asm)
@@ -4955,7 +4983,7 @@ int compile_main(Options& opt) {
                 pid_t pid = ::fork();
                 if (pid == 0) {
                     ::close(pfd[0]);
-                    if (!std::getenv("FTLC_THREADS")) ::setenv("FTLC_THREADS", "2", 0);
+                    if (!std::getenv("FTLC_THREADS")) ::setenv("FTLC_THREADS", "4", 0);
                     ::execvp(main_argv[0], cargv.data());
                     ::_exit(127);
                 } else if (pid > 0) {

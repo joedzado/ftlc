@@ -275,7 +275,7 @@ constexpr bool lowers_target_ops = true, checks_target_ir = true;
 constexpr bool lowers_target_ops = !TargetOps{}.all() || target_fp_to_int_saturates, checks_target_ir = !target_is_x64;
 #endif
 static void optimize_function(const Module& m, Function& f, int level, Function* const* sincos, Function* memset_fn,
-                              Function* memmove_fn, bool new_noreturn) {
+                              Function* memmove_fn, bool new_noreturn, bool ipa_touched = true) {
     compact_ids(f);
     auto clean = [&f] { simplify(f); simplify_cfg(f); eliminate_dead_code(f); };
     if (resolve_constant_p(f)) clean();
@@ -289,7 +289,32 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
     };
     GATED(new_noreturn, end_noreturn_blocks(f));
     bool tables = false;
-    if (level >= 2) {
+    if (level >= 2 && m.optimize_size) {
+        if (ipa_touched) {
+            bool mc = lower_builtin_calls(m, f);
+            bool copies = expand_small_mem_copies(f);
+            if (copies || mc) {
+                canonicalize_constants(f);
+                if (copies) fold_unwritten_loads(m, f);
+                eliminate_dead_code(f);
+                promote_allocas(f);
+            }
+            if (sroa(f)) {
+                eliminate_dead_code(f);
+                thread_constant_branches(f);
+            }
+            if (sanitize.checks && fold_ranged_checks(f)) [[unlikely]] clean();
+            simplify_rounds(f, 1, false);
+        } else if (sanitize.checks && fold_ranged_checks(f)) [[unlikely]] {
+            clean();
+        }
+        if (!f.switches.empty()) switches_to_branches(f);
+        if (fold_exception_flag(m, f)) simplify_cfg(f), eliminate_dead_code(f);
+        merge_duplicate_phis(f);
+        if constexpr (lowers_target_ops)
+            if (lower_target_ops(f)) simplify(f), eliminate_dead_code(f);
+        canonicalize_constants(f);
+    } else if (level >= 2) {
         bool mc = lower_builtin_calls(m, f);
         bool copies = expand_small_mem_copies(f);
         if (copies || mc) {
@@ -1123,10 +1148,17 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         end_noreturn_blocks(f);
         fold_unreachable(f);
         cleanup_function(m, f);
-        if (level >= 2 && eliminate_tail_recursion(f)) cleanup_function(m, f);
-        if (combine_sincos(f, sincos)) eliminate_dead_code(f);
+        if (!m.optimize_size) {
+            if (level >= 2 && eliminate_tail_recursion(f)) cleanup_function(m, f);
+            if (combine_sincos(f, sincos)) eliminate_dead_code(f);
+        }
         list_calls(f);
     });
+    UnorderedMap<const Function*, u32> pre_ipa_epoch;
+    if (level >= 2 && m.optimize_size) {
+        pre_ipa_epoch.reserve(m.funcs.size());
+        for (const Function* f : m.funcs) pre_ipa_epoch.emplace(f, f->ir_epoch);
+    }
     if (level >= 2 && !m.optimize_size) {
         Vec<Function*> candidates;
         compute_write_summaries(m, &candidates);
@@ -1167,7 +1199,12 @@ void optimize(Module& m, int level, FunctionSink* sink) {
     Vec<i32> rep_of = sink && sink->copies && !Facts::on ? identical_functions(m) : Vec<i32>(m.funcs.size(), -1);
     bool verify = verify_memos();
     auto phase = [&](Function& f) {
-        optimize_function(m, f, level, sincos, memset_fn, memmove_fn, new_noreturn);
+        bool ipa_touched = true;
+        if (!pre_ipa_epoch.empty()) {
+            auto it = pre_ipa_epoch.find(&f);
+            ipa_touched = it == pre_ipa_epoch.end() || it->second != f.ir_epoch;
+        }
+        optimize_function(m, f, level, sincos, memset_fn, memmove_fn, new_noreturn, ipa_touched);
         note_undefined_calls(f);
         if (Facts::on) [[unlikely]] Facts::optimized(m, f);
         if (sink) sink->take(f), release_body(f);
